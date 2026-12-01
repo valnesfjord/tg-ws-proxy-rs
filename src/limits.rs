@@ -47,6 +47,21 @@ pub fn soft_nofile_limit() -> usize {
     DEFAULT_NOFILE_LIMIT
 }
 
+/// Count open FDs on Linux, including those held by DNS or an embedder which
+/// the listener's session count cannot see.
+#[cfg(target_os = "linux")]
+pub(crate) fn warn_fd_pressure(limit: usize) {
+    if limit == usize::MAX {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        let open = entries.count().saturating_sub(1); // exclude the directory itself
+        if open >= limit.saturating_sub(limit / 10) {
+            tracing::warn!(open, limit, "Process is approaching its open file limit");
+        }
+    }
+}
+
 /// Compute a safe default for the maximum number of concurrent connections
 /// given the system FD limit and pool configuration.
 ///

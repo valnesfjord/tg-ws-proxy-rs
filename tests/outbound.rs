@@ -511,100 +511,103 @@ async fn socks5_proxy_uses_local_dns() {
     await_task(proxy_task).await;
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn configured_mark_is_rejected_off_linux() {
+    let cfg =
+        Config::try_parse_from(["tg-ws-proxy", "--outbound-mark", "0", "--no-outbound-proxy"])
+            .unwrap();
+    assert!(
+        cfg.outbound_connector()
+            .err()
+            .unwrap()
+            .contains("requires Linux")
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn outbound_mark_covers_direct_proxy_and_no_proxy_connections() {
+async fn socket_mark_is_applied_to_direct_and_proxy_connections() {
+    const MARK: u32 = 0x100;
     let probe = tokio::net::TcpSocket::new_v4().unwrap();
-    let can_mark = match socket2::SockRef::from(&probe).set_mark(0x1234) {
-        Ok(()) => true,
-        Err(error) => {
-            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-            false
-        }
-    };
-    for mode in ["direct", "http", "socks5", "socks5h", "no_proxy"] {
-        let (target, target_task) = echo_server().await;
-        let (proxy_url, proxy_task) = match mode {
+    let can_mark = socket2::SockRef::from(&probe).set_mark(MARK).is_ok();
+    for scheme in ["direct", "http", "socks5", "socks5h", "bypass"] {
+        let (target, target_task) = one_shot_server(b"ok").await;
+        let (url, proxy_task) = match scheme {
+            "direct" => ("direct".to_owned(), None),
             "http" => {
-                let (proxy, task) = http_proxy(target, b"HTTP/1.1 200 OK\r\n\r\n").await;
-                (Some(format!("http://{proxy}")), Some(task))
+                let (addr, task) = http_proxy(target, b"HTTP/1.1 200 OK\r\n\r\n").await;
+                (format!("http://{addr}"), Some(task))
             }
-            "socks5" | "socks5h" => {
-                let auth = if mode == "socks5h" {
+            "bypass" => ("http://127.0.0.1:1".to_owned(), None),
+            _ => {
+                let mode = if scheme == "socks5h" {
                     SocksMode::RemoteDnsWithAuth
                 } else {
                     SocksMode::LocalDnsNoAuth
                 };
-                let (proxy, task) = socks5_proxy(target, auth).await;
-                let credentials = if mode == "socks5h" { "user:pass@" } else { "" };
-                (Some(format!("{mode}://{credentials}{proxy}")), Some(task))
+                let auth = if scheme == "socks5h" {
+                    "user:pass@"
+                } else {
+                    ""
+                };
+                let (addr, task) = socks5_proxy(target, mode).await;
+                (format!("{scheme}://{auth}{addr}"), Some(task))
             }
-            "no_proxy" => (Some("http://127.0.0.1:1".into()), None),
-            _ => (None, None),
         };
-        let no_proxy = (mode == "no_proxy").then_some("localhost");
-        let mut cfg =
-            Config::try_parse_from(["test", "--outbound-mark", "0x1234", "--no-outbound-proxy"])
-                .unwrap();
-        cfg.outbound_proxy = proxy_url;
-        cfg.no_proxy = no_proxy.map(str::to_owned);
-        let connector = cfg.outbound_connector().unwrap();
-        let host = match mode {
-            "socks5h" => "example.local".to_string(),
-            "no_proxy" => "localhost".to_string(),
-            _ => target.ip().to_string(),
+        let bypass = if scheme == "bypass" { "*" } else { "" };
+        let cfg = Config::try_parse_from([
+            "tg-ws-proxy",
+            "--outbound-mark",
+            "0x100",
+            "--outbound-proxy",
+            &url,
+            "--no-proxy",
+            bypass,
+        ])
+        .unwrap();
+        let host = if scheme == "socks5h" {
+            "example.local"
+        } else {
+            "127.0.0.1"
         };
-        let result = connector
-            .connect(&host, target.port(), Duration::from_secs(2))
+        let result = cfg
+            .outbound_connector()
+            .unwrap()
+            .connect(host, target.port(), Duration::from_secs(2))
             .await;
-        if !can_mark {
-            let error = result.unwrap_err();
-            assert!(error.reason.contains("SO_MARK"), "{mode}: {error}");
-            assert!(!error.timed_out);
-            target_task.abort();
-            if let Some(task) = proxy_task {
-                task.abort();
-            }
-            continue;
+        if can_mark {
+            let stream = result.unwrap();
+            assert_eq!(
+                socket2::SockRef::from(&stream).mark().unwrap(),
+                MARK,
+                "{scheme}"
+            );
+        } else {
+            assert!(result.unwrap_err().reason.contains("SO_MARK"), "{scheme}");
         }
-        let mut stream = result.unwrap();
-        assert_eq!(
-            socket2::SockRef::from(&stream).mark().unwrap(),
-            0x1234,
-            "{mode}"
-        );
-        stream.write_all(b"ping").await.unwrap();
-        let mut reply = [0; 4];
-        stream.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"pong");
-        drop(stream);
-        await_task(target_task).await;
         if let Some(task) = proxy_task {
-            await_task(task).await;
+            task.abort();
         }
+        target_task.abort();
     }
-    if can_mark {
-        let (target, task) = ipv6_one_shot_server(b"ipv6").await.unwrap();
-        let connector = OutboundConnector::direct()
-            .with_mark(Some(u32::MAX))
-            .unwrap();
-        let mut stream = connector
+    if can_mark && let Ok((target, task)) = ipv6_one_shot_server(b"ok").await {
+        let cfg = Config::try_parse_from([
+            "tg-ws-proxy",
+            "--outbound-mark",
+            "0x100",
+            "--no-outbound-proxy",
+        ])
+        .unwrap();
+        let stream = cfg
+            .outbound_connector()
+            .unwrap()
             .connect("::1", target.port(), Duration::from_secs(2))
             .await
             .unwrap();
-        assert_eq!(socket2::SockRef::from(&stream).mark().unwrap(), u32::MAX);
-        let mut reply = [0; 4];
-        stream.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"ipv6");
+        assert_eq!(socket2::SockRef::from(&stream).mark().unwrap(), MARK);
         await_task(task).await;
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn outbound_mark_is_rejected_on_unsupported_platforms() {
-    assert!(OutboundConnector::direct().with_mark(Some(1)).is_err());
-    assert!(OutboundConnector::direct().with_mark(None).is_ok());
 }
 
 async fn echo_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

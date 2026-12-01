@@ -31,8 +31,8 @@ use crate::config::{Config, UpstreamTier};
 use crate::outbound::OutboundConnector;
 use crate::runtime::Runtime;
 use crate::ws_client::{
-    CfDialOpts, TgWsStream, connect_cf_record_with_outbound_opts,
-    connect_cf_worker_ws_for_dc_with_outbound_opts, connect_ws_for_dc_with_outbound, media_tag,
+    CfDialOpts, TgWsStream, connect_cf_proxy_record, connect_cf_worker,
+    connect_ws_for_dc_with_outbound, media_tag,
 };
 
 /// Idle Cloudflare connections kept per `(tier, dc, is_media)`.
@@ -175,6 +175,17 @@ impl WsPool {
             #[cfg(test)]
             cf_refill_task_spawns: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn runtime(&self) -> &Arc<Runtime> {
+        &self.runtime
+    }
+
+    /// Return spare descriptors to the OS after an accept fails with EMFILE.
+    /// Active bridges own their sockets separately from these idle buckets.
+    pub(crate) async fn discard_idle(&self) {
+        self.idle.lock().await.clear();
+        self.cf_idle.lock().await.clear();
     }
 
     /// Take a pre-warmed connection from the pool, if available and fresh.
@@ -320,7 +331,7 @@ impl WsPool {
 
     /// Warm up the pool for all configured DCs on startup.
     pub async fn warmup(&self, config: &Config) {
-        let dc_redirects = config.dc_redirects();
+        let dc_redirects = self.runtime.direct_dc_redirects(config);
         let skip_tls = config.skip_tls_verify;
         let pool_size = self.pool_size;
 
@@ -353,7 +364,10 @@ impl WsPool {
             let mut lock = self.idle.lock().await;
             let bucket = lock.entry((dc, is_media)).or_default();
 
-            for ws in new_conns {
+            // A foreground request can finish refilling this bucket while
+            // the startup dials are pending.
+            let room = pool_size.saturating_sub(bucket.len());
+            for ws in new_conns.into_iter().take(room) {
                 bucket.push(PoolEntry {
                     ws,
                     created: Instant::now(),
@@ -485,7 +499,7 @@ impl WsPool {
     async fn cf_connect_one(&self, target: &CfTarget) -> Option<TgWsStream> {
         match target.tier {
             CfTier::Worker => {
-                connect_cf_worker_ws_for_dc_with_outbound_opts(
+                connect_cf_worker(
                     &target.domain,
                     &target.dst,
                     target.dc,
@@ -498,23 +512,24 @@ impl WsPool {
                         disable_tls: target.disable_tls,
                         fail_cooldown: self.runtime.cf_fail_cooldown(),
                     },
+                    Some(&self.runtime.worker_quotas),
                 )
                 .await
             }
-            CfTier::Proxy => {
-                connect_cf_record_with_outbound_opts(
-                    &target.domain,
-                    target.skip_tls_verify,
-                    target.connect_timeout,
-                    self.runtime.outbound(),
-                    CfDialOpts {
-                        cf_ips: self.runtime.cf_ips(),
-                        disable_tls: target.disable_tls,
-                        fail_cooldown: self.runtime.cf_fail_cooldown(),
-                    },
-                )
-                .await
-            }
+            CfTier::Proxy => connect_cf_proxy_record(
+                &target.domain,
+                target.skip_tls_verify,
+                target.connect_timeout,
+                self.runtime.outbound(),
+                CfDialOpts {
+                    cf_ips: self.runtime.cf_ips(),
+                    disable_tls: target.disable_tls,
+                    fail_cooldown: self.runtime.cf_fail_cooldown(),
+                },
+                self.runtime.cf_http_fallback,
+            )
+            .await
+            .into_stream(),
         }
     }
 

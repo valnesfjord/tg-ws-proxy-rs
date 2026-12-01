@@ -31,22 +31,21 @@ needs_bind_capability() {
 	[ "$1" -lt 1024 ] 2>/dev/null
 }
 
-capabilities_available() {
-	[ -x /sbin/ujail ] && [ -r "$1" ]
+valid_outbound_mark() {
+	local digits
+	case "$1" in
+		0[xX]*)
+			digits="${1#??}"
+			case "$digits" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+			digits="${digits#"${digits%%[!0]*}"}"
+			[ "${#digits}" -le 8 ] ;;
+		''|*[!0-9]*) return 1 ;;
+		*) awk -v digits="$1" 'BEGIN { exit !(digits + 0 <= 4294967295) }' ;;
+	esac
 }
 
-outbound_mark_valid() {
-	case "$1" in ''|*[!0-9a-fA-FxX]*) return 1 ;; esac
-	# Avoid shell arithmetic overflow on 32-bit routers; awk represents u32 exactly.
-	awk -v mark="$1" 'BEGIN {
-		if (mark ~ /^0[xX][0-9a-fA-F]+$/) {
-			sub(/^0[xX]0*/, "", mark)
-			exit(length(mark) > 8)
-		}
-		if (mark !~ /^[0-9]+$/) exit 1
-		sub(/^0+/, "", mark)
-		exit(length(mark) > 10 || mark + 0 > 4294967295)
-	}'
+capabilities_available() {
+	[ -x /sbin/ujail ] && [ -r "$1" ]
 }
 
 append_env() {
@@ -164,7 +163,7 @@ start_service() {
 	fi
 	config_get outbound_mark "$SECTION" outbound_mark
 	if [ -n "$outbound_mark" ]; then
-		if ! outbound_mark_valid "$outbound_mark"; then
+		if ! valid_outbound_mark "$outbound_mark"; then
 			logger -t "$NAME" "invalid outbound_mark; expected an unsigned 32-bit decimal or 0x-prefixed hexadecimal value"
 			return 1
 		fi

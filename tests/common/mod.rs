@@ -332,8 +332,7 @@ pub async fn await_task<T>(task: JoinHandle<T>) -> T {
 }
 
 /// Drive one full client connection through the proxy: connect, send a valid
-/// MTProto handshake for DC 2, then disconnect and wait for the handler to
-/// finish its fallback chain.
+/// MTProto handshake for DC 2 and stay connected until its fallback chain ends.
 pub async fn run_proxy_once(config: Config) {
     run_proxy_once_for_dc(config, 2).await;
 }
@@ -347,8 +346,6 @@ pub async fn run_proxy_once_for_dc(config: Config, dc: i16) {
 
     let (handshake, _, _) = generate_client_handshake(&secret, dc, ProtoTag::PaddedIntermediate);
     client.write_all(&handshake).await.unwrap();
-    drop(client);
-
     await_proxy_handler(handler).await;
 }
 
@@ -373,6 +370,7 @@ where
     let runtime = Arc::new(
         Runtime::new(outbound)
             .with_cf_ips(config.cf_ips.clone())
+            .with_cf_http_fallback(config.cf_http_fallback)
             .with_cf_fail_cooldown(Duration::from_secs(config.cf_fail_cooldown))
             .with_fronting(config.fronting_domain.clone()),
     );

@@ -200,21 +200,42 @@ The LuCI page moves from **Services → Telegram WS Proxy** to
 
 ## Local assets
 
-Put the archive, LuCI package and `SHA256SUMS` in one directory and copy them to
-the router. Minimal images may lack SFTP, so stdin over SSH is reliable:
+When the router cannot reach GitHub, download the files **on a computer**
+that can. From one [release](https://github.com/valnesfjord/tg-ws-proxy-rs/releases),
+save these three assets into an empty directory, preserving their filenames:
+
+- The `tg-ws-proxy-*.tar.gz` for your router's CPU (for example,
+  `tg-ws-proxy-mips-unknown-linux-musl-upx.tar.gz` for big-endian MIPS with UPX).
+- The separate `luci-app-tg-ws-proxy-rs` package for your firmware:
+  download the `.apk` for OpenWrt 25.12+ or the `.ipk` for OpenWrt 24.10.
+- `SHA256SUMS`, which the installer reads from the archive's directory.
+
+In that directory, save a copy of the installer itself. The one-line online
+install streams it directly to the shell. Use the tag of the release you chose:
+
+```sh
+TAG=v2.7.2
+curl -fL "https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/$TAG/install.sh" -o install.sh
+```
+
+With one archive and one LuCI package in the directory, run the following
+**on the computer**. Set `ROUTER` to your router's SSH address. The transfer
+uses ordinary SSH, which also works on images without SFTP:
 
 ```bash
 ROUTER=root@openwrt.lan
-ARCHIVE=tg-ws-proxy-aarch64-unknown-linux-musl.tar.gz
-LUCI=luci-app-tg-ws-proxy-rs-2.2.4-r1.apk # use the .ipk on OpenWrt 24.10
+ARCHIVE=$(basename ./tg-ws-proxy-*.tar.gz)
+LUCI=$(basename ./luci-app-tg-ws-proxy-rs*.*pk)
 
-ssh "$ROUTER" "dd of=/tmp/$ARCHIVE 2>/dev/null" < "$ARCHIVE"
-ssh "$ROUTER" "dd of=/tmp/$LUCI 2>/dev/null" < "$LUCI"
-ssh "$ROUTER" 'dd of=/tmp/SHA256SUMS 2>/dev/null' < SHA256SUMS
-ssh "$ROUTER" 'dd of=/tmp/install.sh 2>/dev/null' < install.sh
-ssh "$ROUTER" "chmod 700 /tmp/install.sh && /tmp/install.sh \
+for file in install.sh SHA256SUMS "$ARCHIVE" "$LUCI"; do
+  ssh "$ROUTER" "cat > /tmp/$file" < "$file" || exit 1
+done
+ssh "$ROUTER" "sh /tmp/install.sh \
   --archive /tmp/$ARCHIVE --luci-package /tmp/$LUCI"
 ```
+
+For a fully offline router, install the LuCI package's OpenWrt dependencies
+(`luci-base` and `procd-ujail`, including their dependencies) beforehand.
 
 `--dry-run`, `--arch` and `--package-manager` are available for deterministic
 asset-resolution checks without installation.

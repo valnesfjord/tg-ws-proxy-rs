@@ -139,10 +139,11 @@ What it does on Entware:
   configuration in place. A failed install puts the bit back — the same
   treatment the OpenWrt path gives the 2.2.3 integration it supersedes.
 
-Operate it with the script itself:
+After editing the configuration, restart the service and check its status:
 
 ```bash
-/opt/etc/init.d/S99tg-ws-proxy-rs start|stop|restart|status
+/opt/etc/init.d/S99tg-ws-proxy-rs restart
+/opt/etc/init.d/S99tg-ws-proxy-rs status
 ```
 
 `status` prints the `tg://` link read back out of `/opt/var/log/tg-ws-proxy-rs.log`
@@ -151,6 +152,31 @@ a run went over 1 MiB). Backups land in
 `/opt/var/tg-ws-proxy-backups/install-<stamp>`, three kept. Add extra flags in
 `EXTRA_ARGS` in `/opt/etc/tg-ws-proxy-rs/config.conf`. For example, add
 `--client-idle-timeout 600` for a ten-minute timeout.
+
+### When no Cloudflare domain answers on Keenetic
+
+On Keenetic, `nfqws-menu` can report «Ни один CF-домен не ответил» after
+installing the binary. Its domain ranking runs `--check --default-domains`
+with short timeouts. An empty ranking leaves the default list in place.
+Run the probes directly on the router to see individual domain results:
+
+```sh
+/opt/bin/tg-ws-proxy-rs --check --default-domains
+/opt/bin/tg-ws-proxy-rs --check --default-domains --cf-disable-tls
+```
+
+To test a single zone, replace `--default-domains` with `--cf-domain`
+followed by your zone name. If the second probe prints `[OK ]` for a domain
+that failed the first, that endpoint accepted WebSocket on port 80.
+To use it, append `--cf-disable-tls` to the existing `EXTRA_ARGS` in
+`/opt/etc/tg-ws-proxy-rs/config.conf` and run
+`/opt/etc/init.d/S99tg-ws-proxy-rs restart`. Plain HTTP exposes the hostname
+and MTProto connection metadata on the hop to Cloudflare.
+
+For a report comparing the Rust and Go versions, include the Rust version,
+routing flags, probe results and logs for one attempted client connection.
+Remove the secret, proxy credentials and complete `tg://` links before sharing.
+The Go startup banner alone shows which routes were configured.
 
 ## Configuration via environment
 
@@ -180,6 +206,7 @@ TG_PINNED_UPSTREAM=
 TG_PINNED_MEDIA_UPSTREAM=
 TG_CF_BALANCE=false
 TG_CF_DISABLE_TLS=false
+TG_CF_HTTP_FALLBACK=false
 TG_NO_H2=false
 TG_CF_IP=104.16.1.1,2606:4700::1
 TG_DEFAULT_DOMAINS=false
@@ -196,6 +223,30 @@ When `TG_OUTBOUND_PROXY` is not set, the standard `HTTPS_PROXY`, `ALL_PROXY`,
 `HTTP_PROXY` and `NO_PROXY` variables are honored as well — see
 [Fallbacks.md](Fallbacks.md#outbound-proxy).
 
+## Linux policy routing
+
+Use `--outbound-mark 0x100` or `TG_OUTBOUND_MARK=256` to set the socket mark
+before each outbound TCP connection, including connections to HTTP and SOCKS
+proxies. Firewall and policy routing rules can then match the mark from the
+first packet. An explicit `0` also sets the socket option. Leave the field
+empty in LuCI or omit the flag and variable to use the kernel default.
+
+Linux 5.17 and later accept `CAP_NET_RAW` for `SO_MARK`. Earlier kernels
+require `CAP_NET_ADMIN`. The OpenWrt package supplies `CAP_NET_RAW` through
+ujail when an outbound mark is configured, adding `CAP_NET_BIND_SERVICE` when
+a listener uses a privileged port.
+
+The Docker image runs as UID 1000 by default. To run it with an effective
+`CAP_NET_RAW` on Linux 5.17 or later, start the container as UID 0, drop the
+default capabilities and add only `NET_RAW`. Configure the routing rules in
+the network namespace where the process opens its sockets.
+
+```bash
+docker run -d --name tg-ws-proxy -p 1443:1443 \
+  --user 0:0 --cap-drop ALL --cap-add NET_RAW \
+  -e TG_OUTBOUND_MARK=0x100 valnesfjord/tg-ws-proxy-rs
+```
+
 ## Windows console — no garbled characters
 
 On Windows the console does not enable ANSI/VT colour codes by default, which
@@ -211,36 +262,3 @@ tg-ws-proxy --log-file proxy.log
 # or
 set TG_LOG_FILE=proxy.log && tg-ws-proxy
 ```
-
-## Outbound firewall mark (Linux)
-
-Use `--outbound-mark 0x100` or `TG_OUTBOUND_MARK=0x100` to set `SO_MARK` on
-outbound TCP sockets before connecting, including connections to an outbound
-HTTP/SOCKS proxy. Decimal and hexadecimal unsigned 32-bit values are accepted;
-omitting the option leaves sockets unmarked. Explicit `0` sets a zero mark.
-System resolver DNS queries are not marked by this setting.
-
-The mark can match an existing `ip rule fwmark` or firewall rule that excludes
-these connections from transparent redirection, preventing a routing loop.
-Routing/firewall rules must be configured separately.
-
-Linux requires `CAP_NET_ADMIN`, or `CAP_NET_RAW` on kernels 5.17 and newer
-([socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html)). An unavailable
-capability causes connection failure; the proxy never retries without the mark.
-Android and other operating systems reject a configured mark.
-
-On OpenWrt, configure the mark through LuCI or the `outbound_mark` UCI option:
-
-```sh
-uci set tg-ws-proxy-rs.main.outbound_mark='0x100'
-uci commit tg-ws-proxy-rs
-/etc/init.d/tg-ws-proxy-rs restart
-```
-
-The packaged OpenWrt service grants `CAP_NET_RAW` only when a mark is configured
-(requires Linux 5.17+), and adds `CAP_NET_BIND_SERVICE` only if a listener uses a
-privileged port. `CAP_NET_RAW` also permits raw sockets; grant it only to trusted
-processes. Invalid UCI marks are logged and rejected before starting the service.
-On older kernels, marking requires a custom profile with `CAP_NET_ADMIN`.
-For other service managers or containers, grant the needed capability explicitly
-(for example, Docker `--cap-add NET_RAW` on Linux 5.17+).

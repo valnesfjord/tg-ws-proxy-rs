@@ -225,7 +225,7 @@ pub struct Config {
     pub listen_faketls_domain: Option<String>,
 
     /// Target IP for a DC, e.g. `--dc-ip 2:149.154.167.220`.
-    /// Can be specified multiple times.
+    /// Repeating a DC selects its last target with an available local route.
     /// Default: DC 2 and DC 4 → 149.154.167.220
     #[arg(long = "dc-ip", value_name = "DC:IP", value_parser = parse_dc_ip)]
     pub dc_ip: Vec<(u32, String)>,
@@ -372,6 +372,11 @@ pub struct Config {
     /// WebSocket path to Telegram always uses TLS.
     #[arg(long = "cf-disable-tls", env = "TG_CF_DISABLE_TLS")]
     pub cf_disable_tls: bool,
+
+    /// Retry a timed-out Cloudflare proxy WebSocket over plaintext HTTP on port 80.
+    /// This exposes the HTTP hostname and MTProto connection metadata on that hop.
+    #[arg(long, env = "TG_CF_HTTP_FALLBACK", conflicts_with = "cf_disable_tls")]
+    pub cf_http_fallback: bool,
 
     /// Pin the upstream tier order for non-media connections.
     ///
@@ -686,10 +691,8 @@ pub struct Config {
     #[arg(long = "no-proxy", value_name = "LIST", env = "TG_NO_PROXY")]
     pub no_proxy: Option<String>,
 
-    /// Firewall mark for outbound TCP sockets (Linux; decimal or 0x-prefixed hex).
-    /// Requires CAP_NET_ADMIN, or CAP_NET_RAW on Linux 5.17+.
-    #[arg(long = "outbound-mark", value_name = "MARK", env = "TG_OUTBOUND_MARK",
-        value_parser = parse_outbound_mark)]
+    /// Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex.
+    #[arg(long = "outbound-mark", value_name = "MARK", env = "TG_OUTBOUND_MARK", value_parser = parse_outbound_mark)]
     pub outbound_mark: Option<u32>,
 
     #[arg(skip)]
@@ -754,14 +757,19 @@ pub fn split_cli_args(line: &str) -> Result<Vec<String>, String> {
 }
 
 fn parse_outbound_mark(value: &str) -> Result<u32, String> {
-    let mark = match value
+    let (digits, radix) = match value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
     {
-        Some(hex) => u32::from_str_radix(hex, 16),
-        None => value.parse(),
+        Some(hex) => (hex, 16),
+        None => (value, 10),
     };
-    mark.map_err(|_| "expected a 32-bit unsigned mark (decimal or 0x-prefixed hex)".into())
+    if !digits.starts_with('+')
+        && let Ok(mark) = u32::from_str_radix(digits, radix)
+    {
+        return Ok(mark);
+    }
+    Err("expected an unsigned 32-bit decimal or 0x-prefixed hexadecimal mark".into())
 }
 
 impl Config {
@@ -1005,9 +1013,8 @@ impl Config {
     /// one lookup.
     ///
     /// Scanned in reverse so a DC listed twice resolves to the last `--dc-ip`
-    /// given, matching what collecting into [`Self::dc_redirects`] does. The
-    /// two must agree: the pool warms itself from the map while the routing
-    /// path uses this lookup.
+    /// given, matching what collecting into [`Self::dc_redirects`] does.
+    /// A remote Worker can use this address even without a local IPv6 route.
     pub fn dc_target_ip(&self, dc: u32) -> Option<&str> {
         self.dc_ip
             .iter()
@@ -1061,7 +1068,7 @@ impl Config {
             self.no_proxy.as_deref(),
             !self.no_outbound_proxy,
         )?
-        .with_mark(self.outbound_mark)
+        .with_firewall_mark(self.outbound_mark)
     }
 
     /// The address the TCP listener actually binds to.
@@ -1101,7 +1108,11 @@ impl Config {
 
         // Auto-detect when the bind address is not directly reachable by
         // remote clients (wildcard or loopback).
-        let bind_is_local = matches!(bind_host.as_str(), "0.0.0.0" | "::" | "127.0.0.1" | "::1");
+        // The CLI accepts both bare and bracketed IPv6 listener addresses.
+        if matches!(bind_host.as_str(), "::" | "[::]") {
+            return detect_lan_ip().unwrap_or_else(|| "::1".to_string());
+        }
+        let bind_is_local = matches!(bind_host.as_str(), "0.0.0.0" | "127.0.0.1" | "::1");
         if bind_is_local && let Some(lan_ip) = detect_lan_ip() {
             return lan_ip;
         }

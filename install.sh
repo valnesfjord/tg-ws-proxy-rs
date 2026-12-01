@@ -412,7 +412,7 @@ resolve_remote_assets() {
 
 	ARCHIVE_FILE="$TMP_DIR/$archive_name"
 	LUCI_PACKAGE_FILE="$TMP_DIR/$luci_package_name"
-	dl "$ARCHIVE_URL" "$ARCHIVE_FILE" || die "cannot download binary archive (set GH_MIRROR if GitHub is blocked)"
+	dl "$ARCHIVE_URL" "$ARCHIVE_FILE" || die "cannot download $archive_name (set GH_MIRROR or follow https://github.com/$REPOSITORY/blob/main/docs/OpenWrtPackage.md#local-assets for offline installation)"
 	dl "$LUCI_PACKAGE_URL" "$LUCI_PACKAGE_FILE" || die "cannot download LuCI APK"
 }
 
@@ -420,6 +420,10 @@ resolve_local_assets() {
 	# The LuCI package only exists on OpenWrt; Entware installs the binary alone.
 	if [ "$PLATFORM" = openwrt ]; then
 		[ -n "$LUCI_PACKAGE_FILE" ] || die "--luci-package is required with --archive"
+		case "$LUCI_PACKAGE_FILE" in
+			*."$EXT") ;;
+			*) die "--luci-package requires the separate luci-app-tg-ws-proxy-rs .$EXT release asset" ;;
+		esac
 	fi
 	case "$ARCHIVE_FILE" in
 		*-upx.tar.gz) USE_UPX=1 ;;
@@ -555,6 +559,7 @@ migrate_command_args() {
 				cf_worker_domain)
 					[ "$cf_worker_reset" -eq 1 ] || { uci -q delete tg-ws-proxy-rs.main.cf_worker_domain; cf_worker_reset=1; }
 					uci -q add_list "tg-ws-proxy-rs.main.cf_worker_domain=$arg" ;;
+				outbound_mark) uci -q set "tg-ws-proxy-rs.main.outbound_mark=$arg" ;;
 				dc_ip)
 					[ "$dc_reset" -eq 1 ] || { uci -q delete tg-ws-proxy-rs.main.dc_ip; dc_reset=1; }
 					uci -q add_list "tg-ws-proxy-rs.main.dc_ip=$arg" ;;
@@ -562,7 +567,12 @@ migrate_command_args() {
 			pending=''
 			continue
 		fi
-		case "$arg" in --cf-worker-domain|--cfproxy-worker-domain) pending=cf_worker_domain ;; --dc-ip) pending=dc_ip ;; esac
+		case "$arg" in
+			--cf-worker-domain|--cfproxy-worker-domain) pending=cf_worker_domain ;;
+			--dc-ip) pending=dc_ip ;;
+			--outbound-mark) pending=outbound_mark ;;
+			--outbound-mark=*) uci -q set "tg-ws-proxy-rs.main.outbound_mark=${arg#*=}" ;;
+		esac
 	done < "$BACKUP_DIR/process.cmd"
 }
 
@@ -1405,7 +1415,6 @@ main() {
 	[ -s "$ARCHIVE_FILE" ] || die "binary archive is missing: $ARCHIVE_FILE"
 	[ -s "$LUCI_PACKAGE_FILE" ] || die "LuCI package is missing: $LUCI_PACKAGE_FILE"
 	case "$ARCHIVE_FILE" in *.tar.gz) ;; *) die "binary archive must end in .tar.gz" ;; esac
-	case "$LUCI_PACKAGE_FILE" in *.$EXT) ;; *) die "LuCI package must end in .$EXT" ;; esac
 	verify_assets
 	stage_binary
 

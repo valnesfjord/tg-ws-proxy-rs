@@ -54,11 +54,11 @@ pub struct OutboundConnector {
 impl OutboundConnector {
     pub fn direct() -> Self {
         Self {
+            mark: None,
             config: OutboundConfig {
                 proxy: None,
                 no_proxy: None,
             },
-            mark: None,
         }
     }
 
@@ -68,18 +68,21 @@ impl OutboundConnector {
         use_env: bool,
     ) -> Result<Self, String> {
         Ok(Self {
-            config: OutboundConfig::from_sources(outbound_proxy, no_proxy, use_env)?,
             mark: None,
+            config: OutboundConfig::from_sources(outbound_proxy, no_proxy, use_env)?,
         })
     }
 
-    /// Apply a Linux SO_MARK before connecting, including connections to proxies.
-    pub fn with_mark(mut self, mark: Option<u32>) -> Result<Self, String> {
+    pub(crate) fn with_firewall_mark(mut self, mark: Option<u32>) -> Result<Self, String> {
         if mark.is_some() && !cfg!(target_os = "linux") {
-            return Err("outbound marks are only supported on Linux".into());
+            return Err("--outbound-mark requires Linux".into());
         }
         self.mark = mark;
         Ok(self)
+    }
+
+    pub(crate) fn firewall_mark(&self) -> Option<u32> {
+        self.mark
     }
 
     pub fn summary(&self) -> Option<String> {
@@ -96,25 +99,25 @@ impl OutboundConnector {
         target_port: u16,
         timeout: Duration,
     ) -> Result<TcpStream, OutboundError> {
-        let Some(proxy) = &self.config.proxy else {
-            return connect_direct(target_host, target_port, timeout, self.mark).await;
-        };
-
-        if self.should_bypass(target_host, target_port) {
-            return connect_direct(target_host, target_port, timeout, self.mark).await;
-        }
-
-        match tokio::time::timeout(
-            timeout,
-            connect_via_proxy(proxy, target_host, target_port, self.mark),
-        )
-        .await
+        if let Some(proxy) = &self.config.proxy
+            && !self.should_bypass(target_host, target_port)
         {
+            return match tokio::time::timeout(
+                timeout,
+                self.connect_via_proxy(proxy, target_host, target_port),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(OutboundError::failed),
+                Err(_) => Err(OutboundError::timed_out(format!(
+                    "proxy {} handshake timed out",
+                    proxy.summary()
+                ))),
+            };
+        }
+        match tokio::time::timeout(timeout, self.connect_tcp(target_host, target_port)).await {
             Ok(result) => result.map_err(OutboundError::failed),
-            Err(_) => Err(OutboundError::timed_out(format!(
-                "proxy {} handshake timed out",
-                proxy.summary()
-            ))),
+            Err(_) => Err(OutboundError::timed_out("TCP connect timed out")),
         }
     }
 
@@ -124,134 +127,118 @@ impl OutboundConnector {
             .as_ref()
             .is_some_and(|no_proxy| no_proxy.matches(target_host, target_port))
     }
-}
 
-async fn connect_direct(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-    mark: Option<u32>,
-) -> Result<TcpStream, OutboundError> {
-    match tokio::time::timeout(timeout, connect_tcp(host, port, mark)).await {
-        Ok(result) => result.map_err(OutboundError::failed),
-        Err(_) => Err(OutboundError::timed_out("TCP connect timed out")),
-    }
-}
-
-async fn connect_via_proxy(
-    proxy: &ProxyConfig,
-    target_host: &str,
-    target_port: u16,
-    mark: Option<u32>,
-) -> Result<TcpStream, String> {
-    match proxy.kind {
-        ProxyKind::Http => connect_http_proxy(proxy, target_host, target_port, mark)
-            .await
-            .map_err(|e| format!("HTTP proxy {}: {e}", proxy.summary())),
-        ProxyKind::Socks5 { remote_dns } => {
-            connect_socks5_proxy(proxy, target_host, target_port, remote_dns, mark)
+    async fn connect_via_proxy(
+        &self,
+        proxy: &ProxyConfig,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<TcpStream, String> {
+        match proxy.kind {
+            ProxyKind::Http => self
+                .connect_http_proxy(proxy, target_host, target_port)
                 .await
-                .map_err(|e| format!("SOCKS5 proxy {}: {e}", proxy.summary()))
+                .map_err(|e| format!("HTTP proxy {}: {e}", proxy.summary())),
+            ProxyKind::Socks5 { remote_dns } => self
+                .connect_socks5_proxy(proxy, target_host, target_port, remote_dns)
+                .await
+                .map_err(|e| format!("SOCKS5 proxy {}: {e}", proxy.summary())),
         }
     }
-}
 
-async fn connect_http_proxy(
-    proxy: &ProxyConfig,
-    target_host: &str,
-    target_port: u16,
-    mark: Option<u32>,
-) -> Result<TcpStream, String> {
-    let mut stream = connect_tcp(&proxy.host, proxy.port, mark).await?;
-    let target_host = if target_host.contains(':') && !target_host.starts_with('[') {
-        Cow::Owned(format!("[{target_host}]"))
-    } else {
-        Cow::Borrowed(target_host)
-    };
+    async fn connect_http_proxy(
+        &self,
+        proxy: &ProxyConfig,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<TcpStream, String> {
+        let mut stream = self.connect_tcp(&proxy.host, proxy.port).await?;
+        let target_host = if target_host.contains(':') && !target_host.starts_with('[') {
+            Cow::Owned(format!("[{target_host}]"))
+        } else {
+            Cow::Borrowed(target_host)
+        };
 
-    if let Some(username) = proxy.username.as_deref() {
-        http_connect_tokio_with_basic_auth(
-            &mut stream,
-            &target_host,
-            target_port,
-            username,
-            proxy.password.as_deref().unwrap_or(""),
-        )
-        .await
-    } else {
-        http_connect_tokio(&mut stream, &target_host, target_port).await
-    }
-    .map_err(|e| e.to_string())?;
-
-    Ok(stream)
-}
-
-async fn connect_socks5_proxy(
-    proxy: &ProxyConfig,
-    target_host: &str,
-    target_port: u16,
-    remote_dns: bool,
-    mark: Option<u32>,
-) -> Result<TcpStream, String> {
-    let target = socks5_target(target_host, target_port, remote_dns).await?;
-    let socket = connect_tcp(&proxy.host, proxy.port, mark).await?;
-
-    let stream = if let Some(username) = proxy.username.as_deref() {
-        Socks5Stream::connect_with_password_and_socket(
-            socket,
-            target,
-            username,
-            proxy.password.as_deref().unwrap_or(""),
-        )
-        .await
-    } else {
-        Socks5Stream::connect_with_socket(socket, target).await
-    }
-    .map_err(|e| e.to_string())?;
-
-    Ok(stream.into_inner())
-}
-
-async fn connect_tcp(host: &str, port: u16, mark: Option<u32>) -> Result<TcpStream, String> {
-    #[cfg(target_os = "linux")]
-    if let Some(mark) = mark {
-        let mut last_error = "TCP lookup returned no addresses".to_string();
-        for addr in lookup_host((host, port))
+        if let Some(username) = proxy.username.as_deref() {
+            http_connect_tokio_with_basic_auth(
+                &mut stream,
+                &target_host,
+                target_port,
+                username,
+                proxy.password.as_deref().unwrap_or(""),
+            )
             .await
-            .map_err(|e| format!("TCP lookup: {e}"))?
-        {
-            let socket = match if addr.is_ipv4() {
-                tokio::net::TcpSocket::new_v4()
-            } else {
-                tokio::net::TcpSocket::new_v6()
-            } {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = format!("TCP socket: {error}");
-                    continue;
-                }
-            };
-            // The first SYN must already carry the mark to avoid routing loops.
-            socket2::SockRef::from(&socket)
-                .set_mark(mark)
-                .map_err(|e| {
-                    format!(
-                        "SO_MARK {mark}: {e} (requires CAP_NET_ADMIN or CAP_NET_RAW on Linux 5.17+)"
-                    )
-                })?;
-            match socket.connect(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last_error = format!("TCP connect: {error}"),
-            }
+        } else {
+            http_connect_tokio(&mut stream, &target_host, target_port).await
         }
-        return Err(last_error);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = mark;
+        .map_err(|e| e.to_string())?;
 
-    TcpStream::connect((host, port))
-        .await
-        .map_err(|e| format!("TCP connect: {e}"))
+        Ok(stream)
+    }
+
+    async fn connect_socks5_proxy(
+        &self,
+        proxy: &ProxyConfig,
+        target_host: &str,
+        target_port: u16,
+        remote_dns: bool,
+    ) -> Result<TcpStream, String> {
+        let target = socks5_target(target_host, target_port, remote_dns).await?;
+        let socket = self.connect_tcp(&proxy.host, proxy.port).await?;
+
+        let stream = if let Some(username) = proxy.username.as_deref() {
+            Socks5Stream::connect_with_password_and_socket(
+                socket,
+                target,
+                username,
+                proxy.password.as_deref().unwrap_or(""),
+            )
+            .await
+        } else {
+            Socks5Stream::connect_with_socket(socket, target).await
+        }
+        .map_err(|e| e.to_string())?;
+
+        Ok(stream.into_inner())
+    }
+
+    async fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(mark) = self.mark {
+            let addrs = lookup_host((host, port))
+                .await
+                .map_err(|e| format!("TCP lookup: {e}"))?;
+            let mut last_error = None;
+            for addr in addrs {
+                let socket = if addr.is_ipv4() {
+                    tokio::net::TcpSocket::new_v4()
+                } else {
+                    tokio::net::TcpSocket::new_v6()
+                };
+                let socket = match socket {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
+                socket2::SockRef::from(&socket)
+                    .set_mark(mark)
+                    .map_err(|e| format!("SO_MARK {mark:#x}: {e}"))?;
+                match socket.connect(addr).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            return Err(last_error.map_or_else(
+                || "TCP lookup returned no addresses".to_owned(),
+                |e| format!("TCP connect: {e}"),
+            ));
+        }
+        TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("TCP connect: {e}"))
+    }
 }
 
 async fn socks5_target<'a>(

@@ -59,6 +59,36 @@ async fn check_cf_domain_honors_disabled_tls() {
 }
 
 #[tokio::test]
+async fn check_keeps_domain_and_result_together_when_the_dial_logs_a_warning() {
+    let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_tg-ws-proxy"))
+            .env_clear()
+            .args([
+                "--check",
+                "--cf-domain",
+                "example.net",
+                "--cf-disable-tls",
+                "--outbound-proxy",
+                &format!("http://{proxy_addr}"),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    await_proxy_request(proxy_task).await;
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| {
+            line.trim_start().starts_with("kws2.example.net ") && line.contains("... [FAIL]")
+        }),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
 async fn check_cf_worker_probes_the_dc2_tunnel_through_the_outbound_proxy() {
     let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
     let config = check_config(

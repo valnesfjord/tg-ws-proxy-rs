@@ -55,7 +55,7 @@ use crate::faketls;
 use crate::outbound::OutboundConnector;
 use crate::ws_client::{
     CfDialOpts, connect_cf_worker_ws_for_dc_with_outbound_opts,
-    connect_cf_ws_for_dc_with_outbound_opts, ws_recv, ws_send,
+    connect_cf_ws_for_dc_with_outbound_ordered, ws_recv, ws_send,
 };
 
 // ─── Probe result ─────────────────────────────────────────────────────────────
@@ -82,6 +82,12 @@ impl ProbeStatus {
 
     fn is_ok(&self) -> bool {
         matches!(self, Self::Ok(_))
+    }
+
+    fn print_result(&self, label: &str) {
+        // Router installers parse one row per endpoint. Probe logs can appear
+        // on stdout while a retry is running, so write the whole row together.
+        println!("  {label:40}  ... [{}]  {}", self.marker(), self.detail());
     }
 }
 
@@ -180,16 +186,19 @@ async fn probe_cf_domain(
     timeout: Duration,
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
+    http_fallback: bool,
 ) -> ProbeStatus {
     let start = Instant::now();
-    let (ws, _record, _all_redirects) = connect_cf_ws_for_dc_with_outbound_opts(
+    let (ws, _record, _all_redirects) = connect_cf_ws_for_dc_with_outbound_ordered(
         2,
         &[domain.to_string()],
         false,
         skip_tls,
         timeout,
         outbound,
+        0,
         opts,
+        http_fallback,
     )
     .await;
     if ws.is_some() {
@@ -566,12 +575,16 @@ pub async fn run_check_with_outbound(
         println!("Cloudflare proxy domains (DC2 WebSocket probe):");
 
         for domain in &config.cf_domains {
-            print!("  {:40}  ... ", format!("kws2.{}", domain));
-            // Flush so the user sees the label before the potentially slow probe.
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-
-            let status = probe_cf_domain(domain, skip_tls, cf_timeout, outbound, cf_opts).await;
-            println!("[{}]  {}", status.marker(), status.detail());
+            let status = probe_cf_domain(
+                domain,
+                skip_tls,
+                cf_timeout,
+                outbound,
+                cf_opts,
+                config.cf_http_fallback,
+            )
+            .await;
+            status.print_result(&format!("kws2.{domain}"));
 
             if !status.is_ok() {
                 all_ok = false;
@@ -584,11 +597,8 @@ pub async fn run_check_with_outbound(
         println!();
         println!("Cloudflare Worker domains (DC2 TCP tunnel probe):");
         for domain in cf_worker_domains {
-            print!("  {:40}  ... ", domain);
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-
             let status = probe_cf_worker(domain, skip_tls, cf_timeout, outbound, cf_opts).await;
-            println!("[{}]  {}", status.marker(), status.detail());
+            status.print_result(domain);
 
             if !status.is_ok() {
                 all_ok = false;
@@ -603,11 +613,8 @@ pub async fn run_check_with_outbound(
 
         for proxy in &config.mtproto_proxies {
             let label = format!("{}:{}  [{}]", proxy.host, proxy.port, proxy_kind(proxy));
-            print!("  {:40}  ... ", label);
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-
             let status = probe_mtproto_proxy(proxy, upstream_timeout, outbound).await;
-            println!("[{}]  {}", status.marker(), status.detail());
+            status.print_result(&label);
 
             if !status.is_ok() {
                 all_ok = false;

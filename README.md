@@ -172,13 +172,12 @@ Publishing a beta does not change the stable `releases/latest` channel.
 
 ### Local install
 
-Put the matching `tg-ws-proxy-<target>[-upx].tar.gz`, LuCI APK/IPK and
-`SHA256SUMS` in one directory, then run:
-
-```sh
-sh install.sh --archive /tmp/tg-ws-proxy-<target>.tar.gz \
-  --luci-package /tmp/luci-app-tg-ws-proxy-rs.<apk-or-ipk>
-```
+If the router cannot download from GitHub, use a computer to save
+`install.sh` and three files from the same release: the router's musl
+`.tar.gz`, the separate LuCI package (`.apk` for OpenWrt 25.12+ or `.ipk`
+for 24.10), and `SHA256SUMS`. Copy all four to the router and run
+`sh /tmp/install.sh` with the archive and LuCI package paths.
+[Download, transfer and install commands](docs/OpenWrtPackage.md#local-assets).
 
 ### Configure and operate
 
@@ -233,9 +232,13 @@ install puts the bit back.
 
 ### Configure and operate
 
+Check the running service and print its Telegram link:
+
 ```sh
-/opt/etc/init.d/S99tg-ws-proxy-rs start|stop|restart|status
+/opt/etc/init.d/S99tg-ws-proxy-rs status
 ```
+
+Use the same script with `start`, `stop`, or `restart` to control it.
 
 Settings live in `/opt/etc/tg-ws-proxy-rs/config.conf` and the MTProto secret in
 `secret.conf` beside it, both `0600`; an existing secret and port survive an
@@ -271,10 +274,11 @@ tg-ws-proxy [OPTIONS]
 | `--pool-size <N>` | `4` | Pre-warmed WS connections per DC |
 | `--cf-domain <DOMAIN>` | — | Cloudflare-proxied domain(s) for alternative WS routing, comma-separated |
 | `--cf-worker-domain <DOMAIN>` | — | Cloudflare Worker domain(s) for TCP-tunnel fallback, comma-separated/repeatable |
-| `--default-domains` | off | Fetch and use the built-in CF proxy domain list from GitHub (no Cloudflare setup needed) |
+| `--default-domains` | off | Fetch the community CF proxy domain list from GitHub and refresh it hourly (no Cloudflare setup needed) |
 | `--pinned-upstream <TIERS>` / `--pinned-media-upstream <TIERS>` | default ladder | Pin the upstream tier order (`ws,cfworker,cfproxy,mtproto,tcp`, try-order); the media flag overrides the base one for media connections, which otherwise inherit it (see [docs/Fallbacks.md](docs/Fallbacks.md#pinning-the-tier-order-per-traffic-class)) |
 | `--cf-balance` | off | Round-robin load balance across multiple `--cf-domain` and `--cf-worker-domain` values |
 | `--cf-disable-tls` | off | Use plaintext `ws://` on port 80 for CF proxy and Worker connections; direct Telegram WS remains TLS |
+| `--cf-http-fallback` | off | Retry a timed-out CF proxy WebSocket on port 80. Plain HTTP exposes the hostname and connection metadata. |
 | `--cf-ip <IP>` | DNS | Preferred Cloudflare edge IPv4/IPv6 addresses for CF proxy and Worker connections (comma-separated/repeatable); tries every address, never DNS-falls back |
 | `--ip-fail-cooldown <SECS>` | `3600` | How long to skip the direct WS path for a `--dc-ip` address whose TCP connect timed out, when a Cloudflare/upstream fallback is configured |
 | `--fronting-domain <DOMAIN>` | off | Always present this domain as the TLS SNI for direct WS connections (fronting), e.g. `sprinthost.ru`; needs `--dc-ip` |
@@ -284,7 +288,7 @@ tg-ws-proxy [OPTIONS]
 | `--outbound-proxy <URL>` | — | Proxy for all outgoing connections: `http://`, `socks5://`, or `socks5h://`; `https://` proxy URLs are not supported |
 | `--no-outbound-proxy` | off | Ignore standard outbound proxy environment variables |
 | `--no-proxy <LIST>` | — | Comma-separated host bypass list for `--outbound-proxy` |
-| `--outbound-mark <MARK>` | — | Linux firewall mark for outbound TCP sockets, including proxy connections; decimal or `0x` hex (`TG_OUTBOUND_MARK`) |
+| `--outbound-mark <MARK>` | — | Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex |
 | `--check` | off | Test every configured CF domain and MTProto proxy, print OK/FAIL with latency, then exit `0` if all pass and `1` otherwise |
 | `--check-listener` | off | Implies `--check`: binds and serves, probes its own listener end-to-end (obfuscation handshake, a real `req_pq_multi`, the DC's `resPQ` back), then exits with the check's code |
 | `--print-links` | off | Print every enabled listener's connection links (`inbound<TAB>label<TAB>url` per line) and exit without binding; LuCI uses it for its copy buttons |
@@ -325,7 +329,8 @@ tg-ws-proxy --port 9050 --dc-ip 1:149.154.175.205 --dc-ip 2:149.154.167.220
 tg-ws-proxy --default-domains
 
 # Default domains + CF-first pin (try CF first, fall back to direct WS)
-tg-ws-proxy --default-domains --pinned-upstream cfworker,cfproxy,ws,mtproto,tcp
+tg-ws-proxy --default-domains --dc-ip 2:149.154.167.220 --dc-ip 4:149.154.167.220 \
+            --pinned-upstream cfproxy,ws,tcp
 
 # Your own Cloudflare-proxied domain
 tg-ws-proxy --cf-domain yourdomain.com

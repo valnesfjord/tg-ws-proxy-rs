@@ -95,7 +95,7 @@ tg-ws-proxy --cf-domain yourdomain.com
 
 # CF-first: pin the CF tiers in front of the default ladder
 tg-ws-proxy --dc-ip 2:149.154.167.220 --cf-domain yourdomain.com \
-            --pinned-upstream cfworker,cfproxy,ws,mtproto,tcp
+            --pinned-upstream cfproxy,ws,tcp
 
 # Or via environment variable
 TG_CF_DOMAIN=yourdomain.com tg-ws-proxy
@@ -105,6 +105,14 @@ Media connections in the `cfproxy` tier prefer multiplexed HTTP/2 POST requests
 to `/api`, falling back to WebSocket when HTTP/2 setup fails. Disable this with
 `--no-h2` / `TG_NO_H2=true`; `--cf-disable-tls` also keeps WebSocket. This does
 not change tier order. See [HTTP/2 media multiplexing](CfProxy.md#http2-media-multiplexing).
+
+With repeated `--dc-ip` flags for one DC, the last usable address wins.
+On an IPv4-only host, list an IPv4 address first and an IPv6 address last to
+prefer IPv6 wherever the host has a route. The proxy checks direct IPv6 routes
+using a local routing lookup and refreshes the result on demand after a
+minute. An outbound proxy can reach IPv6 on its own. Targets matched by
+`NO_PROXY` use the local routing lookup. A configured Linux outbound mark
+leaves route selection to the marked TCP socket.
 
 A `--dc-ip` address whose TCP connect *times out* is stepped over for
 `--ip-fail-cooldown` seconds (default one hour) whenever a fallback tier is
@@ -150,6 +158,15 @@ frame's `auth_key_id` is readable and the obfuscation layer is recoverable from
 captured bytes (#123), so each connection through these tiers is identifiable.
 Acceptable for media traffic; not for text — the proxy prints a warning at
 startup whenever a configured CF tier can carry connections over plaintext.
+
+To keep TLS as the first choice, enable `--cf-http-fallback` or
+`TG_CF_HTTP_FALLBACK=true`. After a Cloudflare proxy WebSocket connection
+times out on port 443, the proxy retries the same hostname on port 80.
+Certificate failures, redirects and HTTP errors do not trigger this retry.
+The option applies to `--cf-domain` and `--default-domains`, including
+`--check` and pool refills. Worker and direct Telegram connections retain
+their configured transports. Each plaintext retry exposes the same metadata
+described above. The fallback is off by default.
 
 ### `--cf-ip` — preferred Cloudflare edges
 
@@ -200,7 +217,8 @@ configured. Can be combined with a CF-first pin:
 ```bash
 # Round-robin CF load balancing, tried before direct WS
 tg-ws-proxy --cf-domain d1.example.com,d2.example.com --cf-balance \
-            --pinned-upstream cfworker,cfproxy,ws,mtproto,tcp
+            --dc-ip 2:149.154.167.220 \
+            --pinned-upstream cfproxy,ws,tcp
 ```
 
 ### One-time domain setup
@@ -233,7 +251,10 @@ tg-ws-proxy --cf-worker-domain random-symbols-1234.username.workers.dev
 
 Multiple Worker domains are supported (comma-separated or repeated flag).
 With `--cf-balance`, each new connection starts from a different Worker and
-falls back to the remaining Workers if the first one fails.
+falls back to the remaining Workers if the first one fails. When a Worker
+returns HTTP 429, the proxy pauses new connections to that hostname across all
+DCs, including background pool refills. A numeric `Retry-After` sets the pause
+in seconds (up to 24 hours). Otherwise the proxy retries at midnight UTC.
 
 ```bash
 tg-ws-proxy --cf-worker-domain w1.user.workers.dev,w2.user.workers.dev --cf-balance
@@ -271,8 +292,9 @@ the upstream repository:
 # No Cloudflare account or DNS setup required
 tg-ws-proxy --default-domains
 
-# Enable a CF-first pin so the CF path is tried first
-tg-ws-proxy --default-domains --pinned-upstream cfworker,cfproxy,ws,mtproto,tcp
+# Match the CF-first route and DC2/DC4 direct targets in the Go startup banner
+tg-ws-proxy --default-domains --dc-ip 2:149.154.167.220 --dc-ip 4:149.154.167.220 \
+            --pinned-upstream cfproxy,ws,tcp
 
 # Combine with your own domain (yours gets highest priority)
 tg-ws-proxy --cf-domain yourdomain.com --default-domains
@@ -280,6 +302,13 @@ tg-ws-proxy --cf-domain yourdomain.com --default-domains
 # Test the fetched domains before starting the proxy
 tg-ws-proxy --default-domains --check
 ```
+
+The Rust CLI enables community domains with `--default-domains`. To diagnose a
+difference between clients, run the check above, then start with the same
+routing flags and `--verbose` and connect from Telegram. The startup banner
+shows which routes are configured. The session log shows which DC and tier
+the client actually reached. Remove the proxy secret and connection link before
+sharing logs.
 
 Or via environment variable:
 

@@ -55,9 +55,8 @@ use crate::pool::{CfTarget, CfTier, WsPool};
 use crate::runtime::{AbortOnDrop, Runtime};
 use crate::splitter::MsgSplitter;
 use crate::ws_client::{
-    CfDialOpts, CooldownMap, TgWsStream, WsAttempt, cf_record,
-    connect_cf_worker_ws_for_dc_with_outbound_opts, connect_cf_ws_for_dc_with_outbound_ordered,
-    connect_ws_for_dc_with_outbound, media_tag,
+    CfDialOpts, CooldownMap, TgWsStream, WsAttempt, cf_record, connect_cf_worker,
+    connect_cf_ws_for_dc_with_outbound_ordered, connect_ws_for_dc_with_outbound, media_tag,
 };
 
 type TcpReader = OwnedReadHalf;
@@ -298,14 +297,8 @@ pub async fn handle_client(
     config: Arc<Config>,
     pool: Arc<WsPool>,
 ) {
-    handle_client_with_runtime(
-        stream,
-        peer,
-        config,
-        pool,
-        Arc::new(Runtime::new(OutboundConnector::direct())),
-    )
-    .await;
+    let runtime = Arc::clone(pool.runtime());
+    handle_client_with_runtime(stream, peer, config, pool, runtime).await;
 }
 
 /// Same as [`handle_client`], but uses the supplied runtime context for shared
@@ -338,19 +331,20 @@ pub(crate) fn serve_session(
     let activity = (!idle_timeout.is_zero()).then(|| session.track_activity());
     let ladder = Box::pin(select_bridge(label, session, config, pool, runtime));
     async move {
-        let Some(bridge) = ladder.await else {
-            return;
+        let serve = async {
+            if let Some(bridge) = ladder.await {
+                bridge.await;
+            }
         };
         if let Some(activity) = activity {
-            activity.record();
             tokio::select! {
-                _ = bridge => {}
+                _ = serve => {}
                 _ = activity.wait_for_idle(idle_timeout) => {
                     info!("[{}] session closed after {}s of inactivity", label, idle_timeout.as_secs());
                 }
             }
         } else {
-            bridge.await;
+            serve.await;
         }
     }
 }
@@ -386,7 +380,18 @@ async fn select_bridge(
         dc_idx: session.dc_idx,
         proto: session.proto,
     };
-    let upstream = select_upstream(&route, config.dc_target_ip(dc_id)).await?;
+    let flush_grace = route
+        .timeouts
+        .ws_connect
+        .max(route.timeouts.cf_connect)
+        .max(route.timeouts.upstream_connect);
+    let upstream = tokio::select! {
+        upstream = select_upstream(&route, runtime.direct_dc_target(&config, dc_id)) => upstream?,
+        _ = session.reader.wait_for_disconnect(flush_grace) => {
+            debug!("[{}] DC{}{} client disconnected during upstream setup", label, dc_id, route.media);
+            return None;
+        }
+    };
 
     // Whatever the inbound, the Telegram side is keyed the same way; built
     // after the ladder so these ciphers are not held across it.
@@ -602,8 +607,10 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
     let Some(target_ip) = target_ip else {
         // Every log line already carries the DC, so the reason only has to say
         // what is missing.
-        let reason = "not in --dc-ip config";
-        let Some(fallback) = route.runtime.fallback_ip(route.dc) else {
+        let reason = "no reachable --dc-ip target";
+        let fallback = route.runtime.fallback_ip(route.dc);
+        // A Worker can reach a custom DC even when this host has no IPv6 route.
+        let Some(dst) = fallback.or_else(|| route.config.dc_target_ip(route.dc)) else {
             warn!(
                 "[{}] DC{}{} {} — no fallback IP available",
                 route.label, route.dc, route.media, reason
@@ -611,12 +618,10 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
             return None;
         };
 
-        return Some(
-            route
-                .fallback_chain(fallback, reason)
-                .await
-                .unwrap_or_else(|| route.tcp_fallback(fallback, reason)),
-        );
+        return route
+            .fallback_chain(dst, reason)
+            .await
+            .or_else(|| fallback.map(|ip| route.tcp_fallback(ip, reason)));
     };
 
     // ── An IP that just timed out is stepped over ────────────────────────
@@ -766,7 +771,11 @@ impl Route<'_> {
                     }
                 }
                 UpstreamTier::Cfworker => {
-                    let Some(dst) = self.runtime.fallback_ip(self.dc).or(target_ip) else {
+                    let Some(dst) = self
+                        .runtime
+                        .fallback_ip(self.dc)
+                        .or_else(|| self.config.dc_target_ip(self.dc))
+                    else {
                         debug!(
                             "[{}] DC{}{} pinned cfworker tier has no destination IP, skipping",
                             self.label, self.dc, self.media
@@ -989,7 +998,7 @@ impl Route<'_> {
                 self.label, self.dc, self.media, reason, worker_domain, dst
             );
 
-            let ws = connect_cf_worker_ws_for_dc_with_outbound_opts(
+            let ws = connect_cf_worker(
                 worker_domain,
                 dst,
                 self.dc,
@@ -1002,6 +1011,7 @@ impl Route<'_> {
                     disable_tls: self.config.cf_disable_tls,
                     fail_cooldown: self.timeouts.cf_fail_cooldown,
                 },
+                Some(&self.runtime.worker_quotas),
             )
             .await;
 
@@ -1027,6 +1037,7 @@ impl Route<'_> {
 
                     return Some(ws);
                 }
+                None if self.runtime.worker_quotas.active(worker_domain) => continue,
                 None => {
                     CF_WORKER_FAIL.set(worker_domain.to_string(), self.timeouts.cf_fail_cooldown);
                     warn!(
@@ -1144,6 +1155,7 @@ impl Route<'_> {
                 disable_tls: self.config.cf_disable_tls,
                 fail_cooldown: self.timeouts.cf_fail_cooldown,
             },
+            self.config.cf_http_fallback,
         )
         .await;
 
@@ -1801,12 +1813,15 @@ async fn bridge_tcp(
         runtime,
     } = params;
 
-    let remote = match runtime.outbound().connect(dst, 443, connect_timeout).await {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("[{}] TCP fallback connect failed: {}", label, e);
-            return;
-        }
+    let remote = tokio::select! {
+        result = runtime.outbound().connect(dst, 443, connect_timeout) => match result {
+            Ok(stream) => stream,
+            Err(e) => {
+                warn!("[{}] TCP fallback connect failed: {}", label, e);
+                return;
+            }
+        },
+        _ = reader.wait_for_disconnect(connect_timeout) => return,
     };
 
     let _ = remote.set_nodelay(true);
