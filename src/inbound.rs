@@ -23,7 +23,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::future::Either;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OwnedSemaphorePermit;
@@ -134,6 +134,13 @@ pub(crate) async fn serve<I: Inbound>(
     pool: Arc<WsPool>,
     runtime: Arc<Runtime>,
 ) {
+    if let Some(mark) = config.outbound_mark
+        && (runtime.outbound().firewall_mark() != Some(mark)
+            || pool.runtime().outbound().firewall_mark() != Some(mark))
+    {
+        tracing::error!(%peer, "configured outbound mark does not match the runtime and pool");
+        return;
+    }
     let _ = stream.set_nodelay(true);
     let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(120));
     #[cfg(any(
@@ -201,10 +208,12 @@ impl Planned {
 pub(crate) fn planned(config: &Config) -> Result<Vec<Planned>, String> {
     let host = config.bind_host();
     let mtproto = format!("{}:{}", host, config.port);
-    let mut all = vec![Planned::new(
-        mtproto.parse().map_err(|_| mtproto.clone())?,
-        MtProto,
-    )];
+    let addr = host
+        .parse()
+        .map(|ip| SocketAddr::new(ip, config.port))
+        .or_else(|_| mtproto.parse())
+        .map_err(|_| mtproto)?;
+    let mut all = vec![Planned::new(addr, MtProto)];
     if config.socks_enabled {
         all.push(Planned::new(
             SocketAddr::new(config.socks_host, config.socks_port),
@@ -380,6 +389,36 @@ impl ClientReader {
             tcp: TrackedIo::new(tcp),
             faketls_pending,
         }
+    }
+
+    /// Cancel a pending route when the MTProto client leaves. Peek so the
+    /// first transport frame stays intact for the bridge. With data already
+    /// queued, readability stays set, so check the FIN flag on a timer.
+    pub(crate) async fn wait_for_disconnect(&self, flush_grace: Duration) {
+        let socket = self.tcp.inner.as_ref();
+        match socket.peek(&mut [0]).await {
+            Err(_) => return,
+            Ok(0)
+                if !self
+                    .faketls_pending
+                    .as_ref()
+                    .is_some_and(|p| p.offset < p.data.len()) =>
+            {
+                return;
+            }
+            Ok(0) => {}
+            Ok(_) => loop {
+                match socket.ready(Interest::READABLE | Interest::ERROR).await {
+                    Ok(ready) if ready.is_error() => return,
+                    Ok(ready) if ready.is_read_closed() => break,
+                    Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                    Err(_) => return,
+                }
+            },
+        }
+        // A sender may half-close immediately after its last frame. Give an
+        // in-progress dial time to carry those bytes to a healthy upstream.
+        tokio::time::sleep(flush_grace).await;
     }
 
     pub(crate) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

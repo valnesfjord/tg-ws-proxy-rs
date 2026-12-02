@@ -98,8 +98,7 @@ When `--cf-domain` is configured the proxy:
 When no `--dc-ip` is configured for a DC, the CF proxy is tried as the
 **primary** path (before upstreams / TCP fallback). If `--dc-ip` is omitted
 entirely and `--cf-domain` is set, CF proxy becomes the primary path for
-**all** DCs. To try the CF tiers first even for DCs with `--dc-ip`, pin them
-in front of the ladder: `--pinned-upstream cfworker,cfproxy,ws,mtproto,tcp`
+**all** DCs. To try the CF proxy first even for DCs with `--dc-ip`, use `--pinned-upstream cfproxy,ws,tcp`
 (see [Fallbacks.md](Fallbacks.md#pinning-the-tier-order-per-traffic-class)).
 
 ### Preferred Cloudflare IPs

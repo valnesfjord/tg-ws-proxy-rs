@@ -1,5 +1,27 @@
 use super::*;
 
+#[tokio::test]
+async fn routing_detects_a_fin_behind_queued_data_without_consuming_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (read, _write) = server.into_split();
+    let mut reader = ClientReader::new(read, None);
+    client.write_all(b"first").await.unwrap();
+    drop(client);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.wait_for_disconnect(Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    let mut bytes = [0; 5];
+    reader.tcp.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"first");
+}
+
 #[test]
 fn faketls_pending_uses_an_offset_and_releases_its_record() {
     let mut pending = PendingData::from_record(vec![10, 11, 12, 13, 14], 2);

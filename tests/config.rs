@@ -2,6 +2,48 @@ use clap::Parser;
 use tg_ws_proxy_rs::config::{Config, UpstreamTier};
 
 #[test]
+fn both_ipv6_wildcard_spellings_advertise_a_concrete_address() {
+    let advertised = |host: &str| {
+        Config::try_parse_from(["proxy", "--host", host])
+            .unwrap()
+            .link_host()
+    };
+    let link = advertised("[::]");
+    assert_eq!(link, advertised("::"));
+    assert!(!link.parse::<std::net::IpAddr>().unwrap().is_unspecified());
+}
+
+#[test]
+fn outbound_mark_accepts_only_unsigned_32bit_decimal_and_hex() {
+    for (input, expected) in [
+        ("0", 0),
+        ("0256", 256),
+        ("0x100", 256),
+        ("0X00FFFFFFFF", u32::MAX),
+    ] {
+        let config = Config::try_parse_from(["tg-ws-proxy", "--outbound-mark", input]).unwrap();
+        assert_eq!(config.outbound_mark, Some(expected));
+    }
+    for input in [
+        "",
+        "+1",
+        "-1",
+        "0x+1",
+        "0x",
+        "0x100000000",
+        "4294967296",
+        "0xGG",
+        " 2",
+        "1 ",
+    ] {
+        assert!(
+            Config::try_parse_from(["tg-ws-proxy", "--outbound-mark", input]).is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn ee_secret_supplies_inbound_faketls_domain_and_key() {
     let key = "2a519e5be6c3219c69879e5fa2a0eab8";
     let domain = "www.yandex.ru";
@@ -98,6 +140,17 @@ fn cf_disable_tls_is_opt_in() {
 
     assert!(!default.cf_disable_tls);
     assert!(plaintext.cf_disable_tls);
+}
+
+#[test]
+fn cf_http_fallback_requires_opt_in_and_conflicts_with_plaintext_only() {
+    assert!(!Config::try_parse_from(["proxy"]).unwrap().cf_http_fallback);
+    assert!(
+        Config::try_parse_from(["proxy", "--cf-http-fallback"])
+            .unwrap()
+            .cf_http_fallback
+    );
+    assert!(Config::try_parse_from(["proxy", "--cf-http-fallback", "--cf-disable-tls"]).is_err());
 }
 
 #[test]

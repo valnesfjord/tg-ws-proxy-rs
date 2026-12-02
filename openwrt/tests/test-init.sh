@@ -77,7 +77,7 @@ logger() { EVENTS+=("logger:$*"); }
 
 # shellcheck source=/dev/null
 source "$INIT"
-bind_capability_available() { [[ "$TEST_BIND_CAP_AVAILABLE" == 1 ]]; }
+capabilities_available() { [[ "$TEST_BIND_CAP_AVAILABLE" == 1 ]]; }
 
 has_event() {
     local expected="$1" item
@@ -270,5 +270,35 @@ for expected in 'TG_SOCKS_ENABLED=true' 'TG_SOCKS_HOST=127.0.0.1' 'TG_SOCKS_PORT
     'TG_SOCKS_DC=-2:149.154.167.222,4:149.154.167.91'; do
     has_env "$expected" || { printf 'FAIL: missing SOCKS env %s\n' "$expected" >&2; exit 1; }
 done
+
+TEST_BIND_CAP_AVAILABLE=1
+for port in 1443 443; do
+    for mark in 0 04294967295 0x0 0X00FFFFFFFF 256; do
+        EVENTS=(); ENVS=()
+        CFG[main.socks_enabled]=0
+        CFG[main.port]="$port"
+        CFG[main.outbound_mark]="$mark"
+        start_service
+        profile=mark
+        [[ "$port" == 443 ]] && profile='mark-bind'
+        has_env "TG_OUTBOUND_MARK=$mark" || { printf 'FAIL: missing mark env\n' >&2; exit 1; }
+        has_event "set:capabilities:/etc/capabilities/tg-ws-proxy-rs-$profile.json" || {
+            printf 'FAIL: wrong capabilities for %s on port %s\n' "$mark" "$port" >&2; exit 1
+        }
+    done
+done
+for mark in '+1' '0x+1' '-1' '4294967296' '0X100000000' '0x' '1e3' '1 ' 'invalid'; do
+    EVENTS=()
+    CFG[main.outbound_mark]="$mark"
+    if start_service || has_event 'open:tg-ws-proxy-rs.main'; then
+        printf 'FAIL: service accepted invalid mark %s\n' "$mark" >&2; exit 1
+    fi
+done
+TEST_BIND_CAP_AVAILABLE=0
+CFG[main.outbound_mark]=0x100
+CFG[main.port]=1443
+if start_service || has_event 'open:tg-ws-proxy-rs.main'; then
+    printf 'FAIL: service marked traffic without capability profile\n' >&2; exit 1
+fi
 
 printf 'PASS: init/UCI mapping\n'

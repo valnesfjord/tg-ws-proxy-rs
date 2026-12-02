@@ -139,6 +139,40 @@ fn connect_targets(requests: &[String]) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn pending_upstream_setup_ends_on_client_disconnect_or_idle_timeout() {
+    for (tier, disconnect) in [("cfproxy", true), ("cfproxy", false), ("tcp", true)] {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = proxy_config(
+            &format!("http://{}", proxy.local_addr().unwrap()),
+            &["--cf-domain", "pending.example", "--pinned-upstream", tier],
+        );
+        config.cf_connect_timeout = 60;
+        config.tcp_fallback_timeout = 60;
+        config.client_idle_timeout = if disconnect { 0 } else { 1 };
+        let secret = config.secret_bytes();
+        let (mut client, handler) = start_proxy_connection(config).await;
+        let (handshake, _, _) = generate_client_handshake(&secret, 2, ProtoTag::Intermediate);
+        client.write_all(&handshake).await.unwrap();
+        let (mut outbound, _) = tokio::time::timeout(common::TASK_TIMEOUT, proxy.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = common::read_http_connect_request(&mut outbound).await;
+        let target = if tier == "tcp" {
+            tg_ws_proxy_rs::config::default_dc_ip(2).unwrap()
+        } else {
+            "pending.example"
+        };
+        assert!(request.contains(target), "{request}");
+        if disconnect {
+            drop(client);
+        }
+        await_proxy_handler(handler).await;
+        assert_eq!(outbound.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn proxy_upstream_fallback_uses_outbound_proxy() {
     let (proxy_addr, proxy_task) = rejecting_http_proxy_requests().await;
     let config = proxy_config(
@@ -203,6 +237,112 @@ async fn cf_proxy_is_retried_fresh_on_every_connection_no_cooldown() {
         "expected both connections to retry CF fresh (2 CF attempts + TCP \
          fallback each), got {requests:?}"
     );
+}
+
+#[tokio::test]
+async fn cf_http_fallback_retries_plaintext_only_after_timeout_and_opt_in() {
+    for (enabled, stall, expected) in [
+        (true, "kws2.fallback.example:443", vec!["443", "80"]),
+        (false, "kws2.fallback.example:443", vec!["443"]),
+        (true, "unused", vec!["443", "443"]),
+    ] {
+        let (addr, task) = stalling_http_proxy_requests(stall).await;
+        let mut config = proxy_config(
+            &format!("http://{addr}"),
+            &[
+                "--cf-domain",
+                "fallback.example",
+                "--pinned-upstream",
+                "cfproxy",
+            ],
+        );
+        config.cf_http_fallback = enabled;
+        config.cf_connect_timeout = 1;
+        run_proxy_once(config).await;
+        let requests = await_proxy_requests(task).await;
+        let targets = connect_targets(&requests);
+        let ports: Vec<_> = targets
+            .iter()
+            .map(|t| t.strip_prefix("kws2.fallback.example:").unwrap())
+            .collect();
+        assert_eq!(ports, expected);
+    }
+}
+
+#[tokio::test]
+async fn worker_quota_is_shared_across_dcs_even_with_a_single_pinned_worker() {
+    use tg_ws_proxy_rs::server;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = proxy_config(
+        &format!("http://{}", proxy.local_addr().unwrap()),
+        &[
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--pool-size",
+            "0",
+            "--pinned-upstream",
+            "cfworker",
+            "--cf-worker-domain",
+            "quota.example",
+            "--cf-disable-tls",
+            "--cf-ip",
+            "192.0.2.3,192.0.2.4",
+        ],
+    );
+    let (listen_tx, listen_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(server::run_with_listen(
+        config,
+        async {
+            let _ = stop_rx.await;
+        },
+        |info| {
+            let _ = listen_tx.send(info);
+        },
+    ));
+    let addr = tokio::time::timeout(common::TASK_TIMEOUT, listen_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .addr;
+    let origin = tokio::spawn(async move {
+        let (mut tunnel, _) = proxy.accept().await.unwrap();
+        let _ = common::read_http_connect_request(&mut tunnel).await;
+        tunnel.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        let upgrade = common::read_http_connect_request(&mut tunnel).await;
+        assert!(upgrade.to_ascii_lowercase().contains("host: quota.example"));
+        tunnel
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        proxy
+    });
+    for dc in [2, -4] {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (init, _, _) =
+            generate_client_handshake(&hex::decode(SECRET).unwrap(), dc, ProtoTag::Intermediate);
+        client.write_all(&init).await.unwrap();
+        let mut buf = [0];
+        let count = tokio::time::timeout(common::TASK_TIMEOUT, client.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    let proxy = origin.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), proxy.accept())
+            .await
+            .is_err()
+    );
+    stop_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -740,8 +880,6 @@ async fn inbound_faketls_handshake_is_accepted_and_routed() {
 
     let (handshake, _, _) = generate_client_handshake(&secret, 2, ProtoTag::PaddedIntermediate);
     write_tls_appdata(&mut writer, &handshake).await.unwrap();
-    drop(writer);
-    drop(reader);
 
     await_proxy_handler(handler).await;
 

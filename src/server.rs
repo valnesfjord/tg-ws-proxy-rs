@@ -132,6 +132,7 @@ pub async fn run_with_listen(
     let runtime = Arc::new(
         Runtime::new(outbound)
             .with_cf_ips(config.cf_ips.clone())
+            .with_cf_http_fallback(config.cf_http_fallback)
             .with_cf_fail_cooldown(Duration::from_secs(config.cf_fail_cooldown))
             .with_fronting(config.fronting_domain.clone()),
     );
@@ -234,7 +235,6 @@ pub async fn run_with_listen(
     }
     // `planned` puts MTProto first.
     let bound_addr = listeners[0].addr();
-    let listen_port = bound_addr.port();
     let mtproto_links = listeners[0].links(&config);
     let mut socks_addr = None;
     for listener in &listeners[1..] {
@@ -261,8 +261,9 @@ pub async fn run_with_listen(
     // Auto-compute a safe default when the user has not set --max-connections,
     // so the proxy stays within the process's soft file-descriptor limit.
     let fd_limit = soft_nofile_limit();
-    let dc_redirects = config.dc_redirects();
-    let dc_buckets = dc_redirects.len() * 2; // non-media + media per DC
+    let dc_redirects = runtime.direct_dc_redirects(&config);
+    // Include currently unroutable targets: IPv6 can come up after startup.
+    let dc_buckets = config.dc_redirects().len() * 2; // non-media + media per DC
     let max_connections = match config.max_connections {
         Some(n) => {
             let safe = auto_max_connections(fd_limit, config.pool_size, dc_buckets);
@@ -293,7 +294,7 @@ pub async fn run_with_listen(
         "  Telegram MTProto WS Bridge Proxy  (tg-ws-proxy-rs v{})",
         env!("CARGO_PKG_VERSION")
     );
-    info!("  Listening on   {}:{}", bind_host, listen_port);
+    info!("  Listening on   {}", bound_addr);
     info!("  Secret:        {}", secret);
     if let Some(domain) = config.listen_faketls_domain() {
         info!("  Inbound mode:   FakeTLS ee (SNI: {})", domain);
@@ -329,6 +330,11 @@ pub async fn run_with_listen(
         }
     }
 
+    if config.cf_http_fallback && !config.cf_domains.is_empty() {
+        warn!(
+            "  CF HTTP fallback enabled: a timeout can expose the hostname and MTProto connection metadata on port 80"
+        );
+    }
     if config.cf_disable_tls && (!config.cf_domains.is_empty() || !cf_worker_domains.is_empty()) {
         warn!(
             "  ⚠  CF transport: plaintext ws:// on port 80 — the obfuscated MTProto stream is \
@@ -495,6 +501,9 @@ pub async fn run_with_listen(
     const EMFILE: i32 = 24; // too many open files (per-process fd limit)
     const ENFILE: i32 = 23; // file table overflow (system-wide fd limit)
     let semaphore = Arc::new(Semaphore::new(max_connections));
+    let mut warn_fd_error_at = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut check_fd_budget_at = Instant::now();
     let mut warn_limit_at = Instant::now();
     loop {
         // Block here when we are already at the connection limit.  Pending
@@ -525,21 +534,32 @@ pub async fn run_with_listen(
                 match accepted {
                     // The task holds the permit for the lifetime of the
                     // connection, so the slot frees when it ends.
-                    Ok((stream, peer_addr)) => listener.spawn(
+                    Ok((stream, peer_addr)) => {
+                        #[cfg(target_os = "linux")]
+                        if Instant::now() >= check_fd_budget_at {
+                            crate::limits::warn_fd_pressure(fd_limit);
+                            check_fd_budget_at = Instant::now() + Duration::from_secs(30);
+                        }
+                        listener.spawn(
                         stream,
                         peer_addr,
                         permit,
                         Arc::clone(&config_rx.borrow()),
                         pool.clone(),
                         Arc::clone(&runtime),
-                    ),
+                        );
+                    }
                     Err(e) => {
                         // EMFILE / ENFILE: the process has run out of file descriptors
                         // (e.g. from pool connections).  Back off longer to let
                         // existing connections close, and log at warn-level to avoid
                         // flooding the log with repeated identical messages.
                         if matches!(e.raw_os_error(), Some(EMFILE) | Some(ENFILE)) {
-                            warn!("accept error: {} — backing off to allow FDs to free", e);
+                            if Instant::now() >= warn_fd_error_at {
+                                warn!("accept error: {} — discarding idle pool sockets and backing off", e);
+                                warn_fd_error_at = Instant::now() + Duration::from_secs(30);
+                            }
+                            pool.discard_idle().await;
                             tokio::time::sleep(Duration::from_millis(500)).await;
                         } else {
                             error!("accept error: {}", e);

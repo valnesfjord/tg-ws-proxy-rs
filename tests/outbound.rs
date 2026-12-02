@@ -511,6 +511,105 @@ async fn socks5_proxy_uses_local_dns() {
     await_task(proxy_task).await;
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn configured_mark_is_rejected_off_linux() {
+    let cfg =
+        Config::try_parse_from(["tg-ws-proxy", "--outbound-mark", "0", "--no-outbound-proxy"])
+            .unwrap();
+    assert!(
+        cfg.outbound_connector()
+            .err()
+            .unwrap()
+            .contains("requires Linux")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn socket_mark_is_applied_to_direct_and_proxy_connections() {
+    const MARK: u32 = 0x100;
+    let probe = tokio::net::TcpSocket::new_v4().unwrap();
+    let can_mark = socket2::SockRef::from(&probe).set_mark(MARK).is_ok();
+    for scheme in ["direct", "http", "socks5", "socks5h", "bypass"] {
+        let (target, target_task) = one_shot_server(b"ok").await;
+        let (url, proxy_task) = match scheme {
+            "direct" => ("direct".to_owned(), None),
+            "http" => {
+                let (addr, task) = http_proxy(target, b"HTTP/1.1 200 OK\r\n\r\n").await;
+                (format!("http://{addr}"), Some(task))
+            }
+            "bypass" => ("http://127.0.0.1:1".to_owned(), None),
+            _ => {
+                let mode = if scheme == "socks5h" {
+                    SocksMode::RemoteDnsWithAuth
+                } else {
+                    SocksMode::LocalDnsNoAuth
+                };
+                let auth = if scheme == "socks5h" {
+                    "user:pass@"
+                } else {
+                    ""
+                };
+                let (addr, task) = socks5_proxy(target, mode).await;
+                (format!("{scheme}://{auth}{addr}"), Some(task))
+            }
+        };
+        let bypass = if scheme == "bypass" { "*" } else { "" };
+        let cfg = Config::try_parse_from([
+            "tg-ws-proxy",
+            "--outbound-mark",
+            "0x100",
+            "--outbound-proxy",
+            &url,
+            "--no-proxy",
+            bypass,
+        ])
+        .unwrap();
+        let host = if scheme == "socks5h" {
+            "example.local"
+        } else {
+            "127.0.0.1"
+        };
+        let result = cfg
+            .outbound_connector()
+            .unwrap()
+            .connect(host, target.port(), Duration::from_secs(2))
+            .await;
+        if can_mark {
+            let stream = result.unwrap();
+            assert_eq!(
+                socket2::SockRef::from(&stream).mark().unwrap(),
+                MARK,
+                "{scheme}"
+            );
+        } else {
+            assert!(result.unwrap_err().reason.contains("SO_MARK"), "{scheme}");
+        }
+        if let Some(task) = proxy_task {
+            task.abort();
+        }
+        target_task.abort();
+    }
+    if can_mark && let Ok((target, task)) = ipv6_one_shot_server(b"ok").await {
+        let cfg = Config::try_parse_from([
+            "tg-ws-proxy",
+            "--outbound-mark",
+            "0x100",
+            "--no-outbound-proxy",
+        ])
+        .unwrap();
+        let stream = cfg
+            .outbound_connector()
+            .unwrap()
+            .connect("::1", target.port(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(socket2::SockRef::from(&stream).mark().unwrap(), MARK);
+        await_task(task).await;
+    }
+}
+
 async fn echo_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

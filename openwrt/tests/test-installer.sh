@@ -34,10 +34,37 @@ out="$($INSTALLER --dry-run --archive "$tmp/core-upx.tar.gz" --luci-package "$tm
     printf 'FAIL: IPK dry-run did not retain UPX selection\n' >&2
     exit 1
 }
+if out="$($INSTALLER --dry-run --archive "$tmp/core-upx.tar.gz" --luci-package "$tmp/core-upx.tar.gz" \
+    --arch mips_24kc --package-manager opkg 2>&1)"; then
+    printf 'FAIL: binary tarball accepted as the LuCI package\n' >&2
+    exit 1
+fi
+[[ "$out" == *'separate luci-app-tg-ws-proxy-rs .ipk release asset'* ]]
 
 export TG_WS_PROXY_TEST_MODE=1
 # shellcheck source=/dev/null
 source "$INSTALLER"
+
+(
+    BACKUP_DIR="$tmp/legacy-mark"
+    mkdir -p "$BACKUP_DIR"
+    OLD_CONFIG=0
+    ensure_secret() { return 0; }
+    uci() {
+        if [[ $2 == set && $3 == tg-ws-proxy-rs.main.outbound_mark=* ]]; then
+            migrated="${3##*=}"
+        fi
+    }
+    printf '%s\n' TG_OUTBOUND_MARK=0x22 > "$BACKUP_DIR/process.env"
+    migrate_manual_config
+    [[ $migrated == 0x22 ]]
+    for form in separate equals; do
+        if [[ $form == separate ]]; then printf '%s\n' --outbound-mark 0x100
+        else printf '%s\n' --outbound-mark=0x100; fi > "$BACKUP_DIR/process.cmd"
+        migrate_manual_config
+        [[ $migrated == 0x100 ]] || { printf 'FAIL: command-line mark lost\n' >&2; exit 1; }
+    done
+)
 
 for mapping in \
     aarch64_cortex-a53:aarch64-unknown-linux-musl \
@@ -169,6 +196,8 @@ rm -f "$INIT_ROLLBACK_MARKER"
         /etc/config/tg-ws-proxy-rs
         /etc/init.d/tg-ws-proxy-rs
         /etc/capabilities/tg-ws-proxy-rs.json
+        /etc/capabilities/tg-ws-proxy-rs-mark.json
+        /etc/capabilities/tg-ws-proxy-rs-mark-bind.json
         /usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json
         /usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json
         /usr/share/ucitrack/luci-app-tg-ws-proxy-rs.json

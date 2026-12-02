@@ -22,7 +22,7 @@ use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::websocket_dc;
 use crate::outbound::OutboundConnector;
@@ -39,7 +39,7 @@ use tokio_tungstenite::{
     client_async_with_config,
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use tungstenite::Error as WsError;
 use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
@@ -215,6 +215,41 @@ pub enum WsConnectResult {
     TimedOut,
 }
 
+struct WsUpgrade {
+    outcome: WsConnectResult,
+    retry_after: Option<Duration>,
+}
+
+impl From<WsConnectResult> for WsUpgrade {
+    fn from(outcome: WsConnectResult) -> Self {
+        Self {
+            outcome,
+            retry_after: None,
+        }
+    }
+}
+
+fn worker_retry_after(header: Option<&HeaderValue>, now: SystemTime) -> Duration {
+    const DAY: u64 = 86_400;
+    if let Some(value) = header.and_then(|h| h.to_str().ok()).map(str::trim)
+        && !value.is_empty()
+        && value.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Duration::from_secs(value.parse::<u64>().unwrap_or(DAY).min(DAY));
+    }
+    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Duration::from_secs(DAY - elapsed % DAY)
+}
+
+impl WsConnectResult {
+    pub(crate) fn into_stream(self) -> Option<TgWsStream> {
+        match self {
+            Self::Connected(ws) => Some(ws),
+            _ => None,
+        }
+    }
+}
+
 /// The outcome of walking one DC's WebSocket hostnames.
 ///
 /// The three flags are what the routing ladder backs off on, and they are
@@ -315,6 +350,7 @@ pub async fn connect_ws_with_outbound_mode(
         disable_tls,
     )
     .await
+    .outcome
 }
 
 /// Connect to the DC endpoint and perform the WebSocket upgrade to
@@ -345,13 +381,13 @@ async fn connect_ws_with_path(
     outbound: &OutboundConnector,
     sni_override: Option<&str>,
     disable_tls: bool,
-) -> WsConnectResult {
+) -> WsUpgrade {
     // ── TCP connection to the configured IP ──────────────────────────────
     let port = if disable_tls { 80 } else { 443 };
     let tcp = match outbound.connect(ip, port, timeout).await {
         Ok(s) => s,
-        Err(e) if e.timed_out => return WsConnectResult::ConnectTimedOut(e.reason),
-        Err(e) => return WsConnectResult::Failed(e.reason),
+        Err(e) if e.timed_out => return WsConnectResult::ConnectTimedOut(e.reason).into(),
+        Err(e) => return WsConnectResult::Failed(e.reason).into(),
     };
 
     // Disable Nagle algorithm for lower latency.
@@ -362,7 +398,7 @@ async fn connect_ws_with_path(
     let url = format!("{}://{}{}", scheme, domain, path);
     let mut request = match url.into_client_request() {
         Ok(r) => r,
-        Err(e) => return WsConnectResult::Failed(format!("bad URL: {}", e)),
+        Err(e) => return WsConnectResult::Failed(format!("bad URL: {}", e)).into(),
     };
     {
         let h = request.headers_mut();
@@ -416,9 +452,17 @@ async fn connect_ws_with_path(
             if let WsError::Http(ref resp) = e {
                 let status = resp.status().as_u16();
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    return WsConnectResult::Redirect(status);
+                    return WsConnectResult::Redirect(status).into();
                 }
-
+                if !request_binary_subprotocol && status == 429 {
+                    return WsUpgrade {
+                        outcome: WsConnectResult::Failed("HTTP 429 from server".into()),
+                        retry_after: Some(worker_retry_after(
+                            resp.headers().get(http::header::RETRY_AFTER),
+                            SystemTime::now(),
+                        )),
+                    };
+                }
                 WsConnectResult::Failed(format!("HTTP {} from server", status))
             } else {
                 WsConnectResult::Failed(e.to_string())
@@ -426,6 +470,7 @@ async fn connect_ws_with_path(
         }
         Err(_) => WsConnectResult::TimedOut,
     }
+    .into()
 }
 
 /// Connect to a Cloudflare hostname through the configured preferred edges.
@@ -443,7 +488,7 @@ async fn connect_cf_with_path(
     timeout: Duration,
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
-) -> WsConnectResult {
+) -> WsUpgrade {
     if opts.cf_ips.is_empty() {
         return connect_ws_with_path(
             domain,
@@ -475,7 +520,7 @@ async fn connect_cf_with_path(
         let target = ip.to_string();
         let direct = outbound.connects_directly(&target, port);
         debug!("CF edge trying {} for {}", ip, domain);
-        match connect_ws_with_path(
+        let upgrade = connect_ws_with_path(
             &target,
             domain,
             path,
@@ -486,11 +531,16 @@ async fn connect_cf_with_path(
             None,
             opts.disable_tls,
         )
-        .await
-        {
+        .await;
+        // A Worker quota belongs to its hostname, including on preferred edges.
+        if upgrade.retry_after.is_some() {
+            cooldowns.clear(&ip);
+            return upgrade;
+        }
+        match upgrade.outcome {
             WsConnectResult::Connected(ws) => {
                 cooldowns.clear(&ip);
-                return WsConnectResult::Connected(ws);
+                return WsConnectResult::Connected(ws).into();
             }
             WsConnectResult::Redirect(code) => {
                 cooldowns.clear(&ip);
@@ -513,9 +563,11 @@ async fn connect_cf_with_path(
         }
     }
 
-    last_non_redirect.unwrap_or_else(|| {
-        WsConnectResult::Redirect(last_redirect.expect("non-empty CF IP list attempted"))
-    })
+    last_non_redirect
+        .unwrap_or_else(|| {
+            WsConnectResult::Redirect(last_redirect.expect("non-empty CF IP list attempted"))
+        })
+        .into()
 }
 
 /// Perform the TLS handshake (with optional SNI override) and the WebSocket
@@ -916,6 +968,7 @@ pub async fn connect_cf_ws_for_dc_with_outbound_opts(
         outbound,
         0,
         opts,
+        false,
     )
     .await
 }
@@ -930,6 +983,7 @@ pub(crate) async fn connect_cf_ws_for_dc_with_outbound_ordered(
     outbound: &OutboundConnector,
     first_domain: usize,
     opts: CfDialOpts<'_>,
+    http_fallback: bool,
 ) -> (Option<TgWsStream>, Option<String>, bool) {
     let media = media_tag(is_media);
     let mut all_redirects = true;
@@ -938,14 +992,13 @@ pub(crate) async fn connect_cf_ws_for_dc_with_outbound_ordered(
     while let Some(domain) = attempts.next_domain() {
         debug!("CF WS trying DC{}{} → {}", dc, media, domain);
 
-        match connect_cf_with_path(
+        match connect_cf_proxy_record(
             &domain,
-            "/apiws",
-            true,
             skip_tls_verify,
             timeout,
             outbound,
             opts,
+            http_fallback,
         )
         .await
         {
@@ -1024,20 +1077,55 @@ pub async fn connect_cf_record_with_outbound_opts(
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
 ) -> Option<TgWsStream> {
-    match connect_cf_with_path(
-        record,
-        "/apiws",
-        true,
-        skip_tls_verify,
-        timeout,
-        outbound,
-        opts,
-    )
-    .await
+    connect_cf_proxy_record(record, skip_tls_verify, timeout, outbound, opts, false)
+        .await
+        .into_stream()
+}
+
+pub(crate) async fn connect_cf_proxy_record(
+    record: &str,
+    skip_tls_verify: bool,
+    timeout: Duration,
+    outbound: &OutboundConnector,
+    opts: CfDialOpts<'_>,
+    http_fallback: bool,
+) -> WsConnectResult {
+    let dial = |opts| {
+        connect_cf_with_path(
+            record,
+            "/apiws",
+            true,
+            skip_tls_verify,
+            timeout,
+            outbound,
+            opts,
+        )
+    };
+    let initial = dial(opts).await.outcome;
+    if http_fallback
+        && !opts.disable_tls
+        && matches!(
+            initial,
+            WsConnectResult::TimedOut | WsConnectResult::ConnectTimedOut(_)
+        )
     {
-        WsConnectResult::Connected(ws) => Some(ws),
-        _ => None,
+        info!(
+            "CF proxy {} timed out on port 443, retrying over plaintext WebSocket on port 80",
+            record
+        );
+        let retry = dial(CfDialOpts {
+            disable_tls: true,
+            ..opts
+        })
+        .await
+        .outcome;
+        if matches!(retry, WsConnectResult::Connected(_)) {
+            return retry;
+        }
+        // Keep the original timeout so the domain walk advances after this retry.
+        debug!("CF proxy {} plaintext retry failed: {:?}", record, retry);
     }
+    initial
 }
 
 /// Connect through a Cloudflare Worker TCP tunnel.
@@ -1133,6 +1221,35 @@ pub async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
 ) -> Option<TgWsStream> {
+    connect_cf_worker(
+        worker_domain,
+        dst,
+        dc,
+        is_media,
+        skip_tls_verify,
+        timeout,
+        outbound,
+        opts,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_cf_worker(
+    worker_domain: &str,
+    dst: &str,
+    dc: u32,
+    is_media: bool,
+    skip_tls_verify: bool,
+    timeout: Duration,
+    outbound: &OutboundConnector,
+    opts: CfDialOpts<'_>,
+    quotas: Option<&CooldownMap<String>>,
+) -> Option<TgWsStream> {
+    if quotas.is_some_and(|quotas| quotas.active(worker_domain)) {
+        return None;
+    }
     let path = cf_worker_path(dst, dc, is_media);
     let media = media_tag(is_media);
     debug!(
@@ -1140,7 +1257,7 @@ pub async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
         dc, media, dst, worker_domain
     );
 
-    match connect_cf_with_path(
+    let upgrade = connect_cf_with_path(
         worker_domain,
         &path,
         false,
@@ -1149,8 +1266,17 @@ pub async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
         outbound,
         opts,
     )
-    .await
-    {
+    .await;
+    if let (Some(delay), Some(quotas)) = (upgrade.retry_after, quotas) {
+        quotas.set(worker_domain.to_owned(), delay);
+        warn!(
+            "CF Worker {} returned HTTP 429; retry in {}s",
+            worker_domain,
+            delay.as_secs()
+        );
+        return None;
+    }
+    match upgrade.outcome {
         WsConnectResult::Connected(ws) => Some(ws),
         WsConnectResult::Redirect(code) => {
             warn!(

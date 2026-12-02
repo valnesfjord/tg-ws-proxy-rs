@@ -40,6 +40,23 @@ fn ordered_records_put_the_preferred_variant_first() {
 }
 
 #[test]
+fn worker_quota_uses_bounded_retry_after_or_the_next_utc_day() {
+    let now = UNIX_EPOCH + Duration::from_secs(86_390);
+    for (header, expected) in [
+        (None, 10),
+        (Some("invalid"), 10),
+        (Some("17"), 17),
+        (Some("99999999999999999999999"), 86_400),
+    ] {
+        let header = header.map(HeaderValue::from_static);
+        assert_eq!(
+            worker_retry_after(header.as_ref(), now),
+            Duration::from_secs(expected)
+        );
+    }
+}
+
+#[test]
 fn cf_ip_attempts_skip_edges_in_cooldown() {
     let cooldowns = CooldownMap::new();
     let ips = ["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];

@@ -115,6 +115,26 @@ async fn old_handle_client_public_signature_still_compiles() {
     let _future = handle_client(server, peer, std::sync::Arc::new(config), pool);
 }
 
+#[tokio::test]
+async fn handle_client_rejects_an_unmarked_pool_when_mark_requested() {
+    let config = Config::try_parse_from(["tg-ws-proxy", "--outbound-mark", "0x100"]).unwrap();
+    let pool = Arc::new(WsPool::new(0, Duration::from_secs(55)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, accepted) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let _client = client.unwrap();
+    let (server, peer) = accepted.unwrap();
+    // Waiting for a client handshake here means the mark mismatch was ignored.
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        handle_client(server, peer, Arc::new(config), pool),
+    )
+    .await
+    .unwrap();
+}
+
 #[test]
 fn old_default_domain_helpers_still_compile() {
     let _future = fetch_default_domains();
