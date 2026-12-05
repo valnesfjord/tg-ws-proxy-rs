@@ -54,3 +54,51 @@ async fn a_cloudflare_prefetch_burst_spawns_one_refill_task() {
 
     assert_eq!(pool.cf_refill_task_spawns.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn a_proxy_spare_with_an_old_domain_order_is_discarded() {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.next().await
+    });
+    let pool = Arc::new(WsPool::new(0, Duration::from_secs(60)));
+    let stream = pool
+        .runtime()
+        .outbound()
+        .connect("127.0.0.1", addr.port(), Duration::from_secs(1))
+        .await
+        .unwrap();
+    let (ws, _) = client_async("ws://127.0.0.1", MaybeTlsStream::Plain(stream))
+        .await
+        .unwrap();
+
+    let key = (CfTier::Proxy, 2, false);
+    let old = ["a.example".to_string(), "b.example".to_string()];
+    let current = [old[1].clone(), old[0].clone()];
+    pool.cf_idle.lock().await.insert(
+        key,
+        vec![CfEntry {
+            ws,
+            created: Instant::now(),
+            domain: "kws2.a.example".to_string(),
+            proxy_order: Some(Arc::from(old)),
+            dst: String::new(),
+            skip_tls_verify: false,
+            connect_timeout: Duration::from_secs(1),
+            disable_tls: true,
+        }],
+    );
+    assert!(
+        pool.cf_get_for_order(CfTier::Proxy, 2, false, Some(&current))
+            .await
+            .is_none()
+    );
+    assert!(pool.cf_idle.lock().await[&key].is_empty());
+    server.await.unwrap();
+}

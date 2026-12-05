@@ -11,6 +11,8 @@
 
 const SERVICE = 'tg-ws-proxy-rs';
 const BINARY = '/usr/bin/tg-ws-proxy-rs';
+const INIT = '/etc/init.d/tg-ws-proxy-rs';
+const TRANSPARENT_STATUS = '/tmp/run/tg-ws-proxy-rs/transparent.json';
 // The upstream tg-ws-proxy package runs under this service name and listens on
 // 1443 by default, the same port as this one.
 const UPSTREAM_SERVICE = 'tg-ws-proxy';
@@ -36,6 +38,10 @@ function configuredPort() {
 	return uci.get(SERVICE, 'main', 'port') || '1443';
 }
 
+function transparentEnabled() {
+	return uci.get(SERVICE, 'main', 'transparent') === '1';
+}
+
 // procd only sees the process exit, so a port held by another program shows up
 // as a bare STOPPED that the Start button cannot fix.
 function portInUse(port) {
@@ -50,6 +56,13 @@ function portInUse(port) {
 function serviceStatus() {
 	return L.resolveDefault(callServiceList(SERVICE), {}).then((services) => {
 		const instance = runningInstance(services, SERVICE);
+		if (instance && transparentEnabled()) {
+			return L.resolveDefault(fs.read(TRANSPARENT_STATUS).then(JSON.parse), null)
+				.then(async (routes) => {
+					const probe = routes ? await L.resolveDefault(fs.exec(INIT, ['transparent_ready']), null) : null;
+					return { running: true, transparent: true, routes, ready: probe?.code === 0 };
+				});
+		}
 		if (instance)
 			return { running: true, pid: instance.pid };
 		return portInUse(configuredPort()).then((portBusy) => {
@@ -69,7 +82,11 @@ function statusNode(status) {
 	const state = status.running ? _('RUNNING') : _('STOPPED');
 	const color = status.running ? 'green' : 'red';
 	let detail;
-	if (status.running && status.pid)
+	if (status.running && status.transparent && status.ready)
+		detail = _('Intercepting Telegram TCP on port %s').format(port);
+	else if (status.running && status.transparent)
+		detail = status.routes ? _('Transparent interception is unavailable. Restart the service.') : _('Starting transparent listener');
+	else if (status.running && status.pid)
 		detail = _('PID %s, listening on TCP %s').format(status.pid, port);
 	else if (status.upstream)
 		detail = _('TCP port %s is already in use, and the service of the separate tg-ws-proxy package is running (PID %s). Stop and disable it, or change the listen port.').format(port, status.upstream.pid || '?');
@@ -82,6 +99,27 @@ function statusNode(status) {
 		E('strong', { style: 'color:%s'.format(color) }, state),
 		' — ',
 		detail
+	]);
+}
+
+function transparentRoutes(routes) {
+	if (!routes || !routes.checked_at)
+		return E('p', {}, _('Waiting for route measurements.'));
+	return E('div', {}, [
+		E('p', {}, _('Measured %s').format(new Date(routes.checked_at * 1000).toLocaleString())),
+		E('table', { class: 'table' }, [
+			E('tr', { class: 'tr table-titles' }, [
+				E('th', { class: 'th' }, _('Data center')),
+				E('th', { class: 'th' }, _('Direct TCP')),
+				E('th', { class: 'th' }, _('Fastest Cloudflare probe'))
+			]),
+			...(routes.routes || []).map((route) => E('tr', { class: 'tr' }, [
+				E('td', { class: 'td' }, route.media ? _('DC%s media').format(route.dc) : _('DC%s').format(route.dc)),
+				E('td', { class: 'td' }, route.tcp_tested ? _('%s of %s addresses').format(route.tcp_ok, route.tcp_tested) : '—'),
+				E('td', { class: 'td' }, document.createTextNode(route.cloudflare
+					? _('%s (%s ms)').format(route.cloudflare.domain, route.cloudflare.ms) : '—'))
+			]))
+		])
 	]);
 }
 
@@ -262,6 +300,9 @@ return view.extend({
 			const node = document.getElementById('tg_ws_proxy_service_status');
 			if (node)
 				dom.content(node, statusNode(status));
+			const routes = document.getElementById('tg_ws_proxy_transparent_routes');
+			if (routes)
+				dom.content(routes, status.running ? transparentRoutes(status.routes) : E('p', {}, _('Service stopped.')));
 		});
 	},
 
@@ -325,6 +366,8 @@ return view.extend({
 		const node = document.getElementById('tg_ws_proxy_links');
 		if (!node)
 			return Promise.resolve();
+		if (transparentEnabled())
+			return Promise.resolve();
 		if (!uci.get(SERVICE, 'main', 'secret')) {
 			dom.content(node, E('em', {}, _('No proxy secret is set yet.')));
 			return Promise.resolve();
@@ -357,7 +400,7 @@ return view.extend({
 	handleServiceAction(action, event) {
 		const button = event.currentTarget;
 		button.disabled = true;
-		return fs.exec('/etc/init.d/tg-ws-proxy-rs', [action]).then((result) => {
+		return fs.exec(INIT, [action]).then((result) => {
 			if (result.code !== 0)
 				throw new Error(_('Command failed'));
 			return new Promise((resolve) => window.setTimeout(resolve, 500));
@@ -405,12 +448,23 @@ return view.extend({
 						click: ui.createHandlerFn(self, 'handleServiceAction', 'stop'),
 						disabled: isReadonlyView
 					}, _('Stop'))
-				])
+				]),
+				...(transparentEnabled() ? [
+					E('h3', {}, _('Transparent routes')),
+					E('button', {
+						class: 'btn cbi-button cbi-button-action',
+						click: ui.createHandlerFn(self, 'handleServiceAction', 'pick'),
+						disabled: isReadonlyView
+					}, _('Recheck routes')),
+					E('div', { id: 'tg_ws_proxy_transparent_routes' }, transparentRoutes(null))
+				] : [])
 			]);
 		};
 
 		s = m.section(form.TypedSection);
 		s.render = function() {
+			if (transparentEnabled())
+				return E('div');
 			window.setTimeout(() => self.updateLinks(), 0);
 			return E('div', { class: 'cbi-section' }, [
 				E('h3', {}, _('Connection links')),
@@ -430,9 +484,23 @@ return view.extend({
 		o = addFlag(s, 'general', 'enabled', _('Enable service'),
 			_('Start tg-ws-proxy-rs under procd and enable automatic respawn.'), '0');
 
+		o = addFlag(s, 'general', 'transparent', _('Transparent Telegram mode'),
+			_('Intercept Telegram TCP on selected LAN devices. Requires nftables, ip-full and kmod-nft-tproxy.'), '0');
+		o = s.taboption('general', form.DynamicList, 'transparent_interface', _('LAN devices'));
+		o.placeholder = 'br-lan';
+		o.depends('transparent', '1');
+		o.retain = true;
+		o.validate = function(sectionId, value) {
+			if (!value || (/^[a-zA-Z0-9._:-]{1,15}$/.test(value) && !['lo', '.', '..'].includes(value)))
+				return true;
+			return _('Enter a LAN interface name, for example br-lan.');
+		};
+
 		o = addValue(s, 'general', 'host', _('Listen address'), null,
 			'ipaddr', '0.0.0.0', '0.0.0.0');
 		o.rmempty = false;
+		o.depends('transparent', '0');
+		o.retain = true;
 
 		o = addValue(s, 'general', 'port', _('Listen port'), null,
 			'port', '1443', '1443');
@@ -440,20 +508,23 @@ return view.extend({
 
 		o = addFlag(s, 'general', 'socks_enabled', _('Enable SOCKS5 input'),
 			_('Telegram TCP only. Shares the existing WebSocket and fallback settings. No SOCKS authentication.'), '0');
+		o.depends('transparent', '0');
+		o.retain = true;
 		o = addValue(s, 'general', 'socks_host', _('SOCKS5 listen address'),
 			_('Keep 127.0.0.1 for Forkop on this router. A LAN address allows trusted devices to connect without a password.'),
 			'ipaddr(1)', '127.0.0.1', '127.0.0.1');
-		o.depends('socks_enabled', '1');
+		o.depends({ socks_enabled: '1', transparent: '0' });
 		o.retain = true;
 		o.rmempty = false;
 		o = addValue(s, 'general', 'socks_port', _('SOCKS5 listen port'), null,
 			'port', '1080', '1080');
-		o.depends('socks_enabled', '1');
+		o.depends({ socks_enabled: '1', transparent: '0' });
 		o.retain = true;
 		o.rmempty = false;
-		o = s.taboption('general', form.DynamicList, 'socks_dc', _('SOCKS5 destination DC mappings'),
+		o = s.taboption('general', form.DynamicList, 'socks_dc', _('Client destination DC mappings'),
 			_('Optional signed DC:IP entries for client destinations missing from the built-in map; a negative DC marks a media address, e.g. -2:203.0.113.10 for DC2 media. These do not change upstream DC overrides.'));
 		o.depends('socks_enabled', '1');
+		o.depends('transparent', '1');
 		o.retain = true;
 		o.validate = function(sectionId, value) {
 			if (!value) return true;
@@ -466,11 +537,17 @@ return view.extend({
 			_('Comma-separated proxy secrets stored in UCI. Leave empty once to generate one persistent random secret at service start.'));
 		o.password = true;
 		o.validate = validateSecrets;
+		o.depends('transparent', '0');
+		o.retain = true;
 
 		o = addValue(s, 'general', 'link_ip', _('Public link host'),
 			_('Hostname or IP advertised in the generated tg:// proxy link.'), 'host');
+		o.depends('transparent', '0');
+		o.retain = true;
 		o = addValue(s, 'general', 'listen_faketls_domain', _('Inbound FakeTLS domain'),
 			_('Optional SNI hostname for inbound FakeTLS camouflage.'), 'hostname');
+		o.depends('transparent', '0');
+		o.retain = true;
 
 		o = s.taboption('routing', form.DynamicList, 'dc_ip', _('Telegram DC overrides'),
 			_('One entry per line in DC:IP form, for example 2:149.154.167.220.'));

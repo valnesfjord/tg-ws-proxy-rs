@@ -134,18 +134,18 @@ const REQ_PQ_MULTI_LEN: usize = 44;
 /// fixed-width and the padding is always zero, so the frame is filled in place
 /// rather than built up from buffers.
 ///
-/// The message id is `unixtime << 32`, as the protocol defines it, and comes
+/// The message id is Unix time in fixed-point with the bottom two bits clear and comes
 /// from the local clock: a router whose RTC has not been set yet can be
 /// refused here while its clients, which use their own clocks, are not.
-fn build_req_pq_multi() -> [u8; REQ_PQ_MULTI_LEN] {
+pub(crate) fn build_req_pq_multi() -> [u8; REQ_PQ_MULTI_LEN] {
     const REQ_PQ_MULTI_CTOR: u32 = 0xbe7e_8ef1;
     const BODY_LEN: usize = 4 + 16;
 
-    let msg_id = SystemTime::now()
+    let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        << 32;
+        .unwrap_or_default();
+    let fraction = (u64::from(time.subsec_nanos()) << 32) / 1_000_000_000;
+    let msg_id = (time.as_secs() << 32) | (fraction & !3).max(4);
 
     let mut frame = [0u8; REQ_PQ_MULTI_LEN];
     // The length prefix covers the packet: 8 + 8 + 4 + body, already a
@@ -171,6 +171,19 @@ fn reply_is_res_pq(plain: &[u8]) -> bool {
     ctor.copy_from_slice(&header[FRAME_CTOR_OFFSET..FRAME_HEADER_LEN]);
 
     u64::from_le_bytes(auth_key_id) == 0 && u32::from_le_bytes(ctor) == RES_PQ_CTOR
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn matches_res_pq(request: &[u8; REQ_PQ_MULTI_LEN], reply: &[u8]) -> bool {
+    let Some(header) = reply.get(..44) else {
+        return false;
+    };
+    let frame_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    let body_len = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
+    reply_is_res_pq(header)
+        && frame_len == reply.len() - 4
+        && (36..=reply.len() - 24).contains(&body_len)
+        && header[28..44] == request[28..44]
 }
 
 // ─── Individual probes ────────────────────────────────────────────────────────

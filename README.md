@@ -99,6 +99,13 @@ binary, without the LuCI package. See
 
 Or use the `tg://proxy?...` link that is printed on startup.
 
+## Transparent Telegram on Linux and OpenWrt
+
+Enable **Transparent Telegram mode** in LuCI to intercept Telegram TCP from
+selected LAN devices. On Linux, run `sudo tg-ws-proxy --transparent
+--transparent-interface br-lan`. Telegram clients can connect directly with
+their app proxy turned off. See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram).
+
 ## Optional SOCKS5 input / Forkop
 
 Enable `--socks-enabled` (or **Enable SOCKS5 input** in LuCI) to expose a separate
@@ -266,9 +273,11 @@ tg-ws-proxy [OPTIONS]
 | `--link-ip <IP>` | auto-detected | IP shown in the `tg://` link (see [Router deployment](docs/Deployment.md#router-deployment)) |
 | `--secret <HEX>` | random | 32 hex-char MTProto secret (repeatable / comma-separated for per-user secrets) |
 | `--listen-faketls-domain <DOMAIN>` | — | Accept inbound clients with `ee` FakeTLS and advertise this SNI domain in the link |
+| `--transparent` | off | Intercept Telegram TCP from LAN with Linux TPROXY on `--port` (`TG_TRANSPARENT`). See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram). |
+| `--transparent-interface <IFACE>` | `br-lan` | Incoming LAN interface for `--transparent`. Repeat the flag or separate interface names with commas (`TG_TRANSPARENT_INTERFACE`). |
 | `--socks-enabled` | off | Also listen for Telegram over SOCKS5, no authentication (see [docs/Forkop.md](docs/Forkop.md)) |
 | `--socks-host <IP>` / `--socks-port <PORT>` | `127.0.0.1` / `1080` | SOCKS5 listen address |
-| `--socks-dc <DC:IP>` | built-in map | Extra SOCKS destination mappings, signed (`-2` = DC2 media), comma-separated/repeatable |
+| `--socks-dc <DC:IP>` | built-in map | Extra destination mappings for SOCKS5 and transparent mode. Signed (`-2` = DC2 media), comma-separated/repeatable. |
 | `--dc-ip <DC:IP>` | DC2 + DC4 | Target IP per DC (repeatable); omit when using `--cf-domain` to let CF proxy handle all DCs |
 | `--buf-kb <KB>` | `256` | Socket buffer size (accepted but currently unused) |
 | `--pool-size <N>` | `4` | Pre-warmed WS connections per DC |
@@ -289,7 +298,7 @@ tg-ws-proxy [OPTIONS]
 | `--no-outbound-proxy` | off | Ignore standard outbound proxy environment variables |
 | `--no-proxy <LIST>` | — | Comma-separated host bypass list for `--outbound-proxy` |
 | `--outbound-mark <MARK>` | — | Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex |
-| `--check` | off | Test every configured CF domain and MTProto proxy, print OK/FAIL with latency, then exit `0` if all pass and `1` otherwise |
+| `--check` | off | Test configured Cloudflare proxy and Worker domains and MTProto proxies, print latency, and exit `0` if all pass. With `--transparent`, check routes without installing firewall rules and exit `0` if an allowed route answers an MTProto request. |
 | `--check-listener` | off | Implies `--check`: binds and serves, probes its own listener end-to-end (obfuscation handshake, a real `req_pq_multi`, the DC's `resPQ` back), then exits with the check's code |
 | `--print-links` | off | Print every enabled listener's connection links (`inbound<TAB>label<TAB>url` per line) and exit without binding; LuCI uses it for its copy buttons |
 | `--log-file <PATH>` | — | Write logs to a file instead of stderr (no ANSI color codes) |

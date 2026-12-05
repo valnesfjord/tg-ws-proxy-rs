@@ -35,6 +35,8 @@ pub struct Runtime {
     cf_fail_cooldown: Duration,
     pub(crate) cf_http_fallback: bool,
     pub(crate) worker_quotas: crate::ws_client::CooldownMap<String>,
+    #[cfg(target_os = "linux")]
+    pub(crate) transparent: Option<crate::transparent::Health>,
     /// Domain-fronting SNI, when enabled via `--fronting-domain`. `None` means
     /// fronting is disabled entirely; `Some` means every direct-WebSocket
     /// connect presents it as the SNI — unconditionally, with no trigger
@@ -54,6 +56,8 @@ impl Runtime {
             cf_fail_cooldown: Duration::from_secs(60),
             cf_http_fallback: false,
             worker_quotas: crate::ws_client::CooldownMap::new(),
+            #[cfg(target_os = "linux")]
+            transparent: None,
             fronting_domain: None,
         }
     }

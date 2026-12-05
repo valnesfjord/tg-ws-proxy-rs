@@ -2,6 +2,26 @@ use clap::Parser;
 use tg_ws_proxy_rs::config::{Config, UpstreamTier};
 
 #[test]
+fn transparent_is_opt_in_and_accepts_multiple_lan_interfaces() {
+    let base = Config::try_parse_from(["tg-ws-proxy"]).unwrap();
+    assert!(!base.transparent);
+    let enabled = Config::try_parse_from([
+        "tg-ws-proxy",
+        "--transparent",
+        "--transparent-interface",
+        "br-lan,br-guest",
+        "--transparent-interface",
+        "eth0.3",
+    ])
+    .unwrap();
+    assert!(enabled.transparent);
+    assert_eq!(
+        enabled.transparent_interface,
+        ["br-lan", "br-guest", "eth0.3"]
+    );
+    assert!(Config::try_parse_from(["tg-ws-proxy", "--transparent", "--socks-enabled"]).is_err());
+}
+#[test]
 fn both_ipv6_wildcard_spellings_advertise_a_concrete_address() {
     let advertised = |host: &str| {
         Config::try_parse_from(["proxy", "--host", host])

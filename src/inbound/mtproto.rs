@@ -12,7 +12,9 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf as TcpReader, OwnedWriteHalf as TcpWriter};
 use tracing::debug;
 
-use super::{ClientReader, ClientWriter, Inbound, Link, PendingData, Reject, Session};
+use super::{
+    ClientReader, ClientWriter, Inbound, Link, MtprotoTransport, PendingData, Reject, Session,
+};
 use crate::config::Config;
 use crate::crypto::{build_client_ciphers, parse_handshake};
 use crate::faketls::{
@@ -63,13 +65,15 @@ impl Inbound for MtProto {
             return Err(Reject::Close);
         };
         let dc_idx = if info.is_media { -dc } else { dc };
-        Ok(Session {
+        Ok(Session::mtproto(
             reader,
             writer,
-            dc_idx,
-            proto: info.proto,
-            obfuscation: Some(build_client_ciphers(&info.prekey_and_iv, secret)),
-        })
+            MtprotoTransport {
+                dc_idx,
+                proto: info.proto,
+                obfuscation: Some(build_client_ciphers(&info.prekey_and_iv, secret)),
+            },
+        ))
     }
 
     /// One `tg://proxy` link per secret, the primary one first.

@@ -12,4 +12,6 @@ pub mod proxy;
 pub mod runtime;
 pub mod server;
 pub mod splitter;
+#[cfg(target_os = "linux")]
+mod transparent;
 pub mod ws_client;

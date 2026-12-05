@@ -13,6 +13,8 @@
 
 pub(crate) mod mtproto;
 pub mod socks;
+#[cfg(target_os = "linux")]
+mod transparent;
 
 use std::future::{Future, poll_fn};
 use std::io;
@@ -46,6 +48,12 @@ use crate::runtime::Runtime;
 pub(crate) struct Session {
     pub(crate) reader: ClientReader,
     pub(crate) writer: ClientWriter,
+    pub(crate) transport: Option<MtprotoTransport>,
+    #[cfg(target_os = "linux")]
+    pub(crate) intercepted: Option<Box<Intercepted>>,
+}
+
+pub(crate) struct MtprotoTransport {
     /// Signed DC index: negative for a media DC.
     pub(crate) dc_idx: i16,
     pub(crate) proto: ProtoTag,
@@ -54,7 +62,28 @@ pub(crate) struct Session {
     pub(crate) obfuscation: Option<(AesCtr256, AesCtr256)>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct Intercepted {
+    pub(crate) destination: SocketAddr,
+    pub(crate) header: Vec<u8>,
+    pub(crate) dc_idx: Option<i16>,
+}
+
 impl Session {
+    pub(crate) fn mtproto(
+        reader: ClientReader,
+        writer: ClientWriter,
+        transport: MtprotoTransport,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            transport: Some(transport),
+            #[cfg(target_os = "linux")]
+            intercepted: None,
+        }
+    }
+
     pub(crate) fn track_activity(&mut self) -> ClientActivity {
         let activity = ClientActivity(Arc::new(Mutex::new(Instant::now())));
         self.reader.tcp.activity = Some(activity.clone());
@@ -195,6 +224,13 @@ impl Planned {
     }
 
     pub(crate) async fn bind(self) -> io::Result<Listener> {
+        #[cfg(target_os = "linux")]
+        if self.inbound.name() == transparent::Transparent::NAME {
+            return Ok(Listener {
+                socket: transparent::bind(self.addr)?,
+                planned: self,
+            });
+        }
         Ok(Listener {
             socket: TcpListener::bind(self.addr).await?,
             planned: self,
@@ -206,6 +242,26 @@ impl Planned {
 /// The one place a listener protocol is registered: the server binds these
 /// and `--print-links` describes them. `Err` carries the unparsable address.
 pub(crate) fn planned(config: &Config) -> Result<Vec<Planned>, String> {
+    if config.transparent {
+        #[cfg(not(target_os = "linux"))]
+        return Err("--transparent requires Linux".into());
+        #[cfg(target_os = "linux")]
+        {
+            use std::net::{Ipv4Addr, Ipv6Addr};
+
+            crate::transparent::validate(config)?;
+            return Ok(vec![
+                Planned::new(
+                    SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), config.port),
+                    transparent::Transparent,
+                ),
+                Planned::new(
+                    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), config.port),
+                    transparent::Transparent,
+                ),
+            ]);
+        }
+    }
     let host = config.bind_host();
     let mtproto = format!("{}:{}", host, config.port);
     let addr = host
@@ -350,7 +406,8 @@ pub(crate) const CLIENT_READ_BUF_SIZE: usize = TLS_MAX_RECORD_PAYLOAD + TLS_READ
 /// The client's side of a session, with any listener camouflage removed.
 pub(crate) struct ClientReader {
     tcp: TrackedIo<OwnedReadHalf>,
-    faketls_pending: Option<PendingData>,
+    pending: Option<PendingData>,
+    faketls: bool,
 }
 
 /// Handshake bytes that arrived in the same FakeTLS record as the MTProto
@@ -387,22 +444,30 @@ impl ClientReader {
     pub(crate) fn new(tcp: OwnedReadHalf, faketls_pending: Option<PendingData>) -> Self {
         Self {
             tcp: TrackedIo::new(tcp),
-            faketls_pending,
+            faketls: faketls_pending.is_some(),
+            pending: faketls_pending,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replay(&mut self, data: Vec<u8>, offset: usize) {
+        debug_assert!(!self.faketls);
+        self.pending = Some(PendingData::from_record(data, offset));
     }
 
     /// Cancel a pending route when the MTProto client leaves. Peek so the
     /// first transport frame stays intact for the bridge. With data already
     /// queued, readability stays set, so check the FIN flag on a timer.
-    pub(crate) async fn wait_for_disconnect(&self, flush_grace: Duration) {
+    pub(crate) async fn wait_for_disconnect(&self, flush_grace: Duration, buffered: bool) {
         let socket = self.tcp.inner.as_ref();
         match socket.peek(&mut [0]).await {
             Err(_) => return,
             Ok(0)
-                if !self
-                    .faketls_pending
-                    .as_ref()
-                    .is_some_and(|p| p.offset < p.data.len()) =>
+                if !buffered
+                    && !self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.offset < p.data.len()) =>
             {
                 return;
             }
@@ -422,12 +487,13 @@ impl ClientReader {
     }
 
     pub(crate) async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match &mut self.faketls_pending {
-            Some(pending) => match pending.read(buf) {
-                Some(n) => Ok(n),
-                None => read_tls_appdata(&mut self.tcp, buf).await,
-            },
-            None => self.tcp.read(buf).await,
+        if let Some(n) = self.pending.as_mut().and_then(|pending| pending.read(buf)) {
+            return Ok(n);
+        }
+        if self.faketls {
+            read_tls_appdata(&mut self.tcp, buf).await
+        } else {
+            self.tcp.read(buf).await
         }
     }
 
@@ -469,6 +535,11 @@ impl ClientWriter {
         } else {
             self.tcp.write_all(data).await
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
+        self.tcp.shutdown().await
     }
 }
 

@@ -33,8 +33,12 @@ assert "/sbin/logread -e tg-ws-proxy-rs" in acl["read"]["file"]
 # service's port is held by another program, and the connection links
 # (`--print-links` exits without binding anything).
 for probe in ("/usr/bin/tg-ws-proxy-rs --version", "/bin/netstat -lnt",
-              "/usr/bin/tg-ws-proxy-rs --print-links *"):
+              "/usr/bin/tg-ws-proxy-rs --print-links *",
+              "/etc/init.d/tg-ws-proxy-rs transparent_ready"):
     assert acl["read"]["file"].get(probe) == ["exec"], probe
+assert acl["read"]["file"]["/tmp/run/tg-ws-proxy-rs/transparent.json"] == ["read"]
+assert set(acl["read"]["ubus"]["file"]) == {"read", "exec"}
+assert acl["write"]["ubus"]["file"] == ["exec"]
 assert "list" in acl["read"]["ubus"]["service"]
 assert "rc" not in acl["write"].get("ubus", {})
 service_commands = acl["write"]["file"]
@@ -42,6 +46,7 @@ assert set(service_commands) == {
     "/etc/init.d/tg-ws-proxy-rs start",
     "/etc/init.d/tg-ws-proxy-rs restart",
     "/etc/init.d/tg-ws-proxy-rs stop",
+    "/etc/init.d/tg-ws-proxy-rs pick",
 }
 assert all(actions == ["exec"] for actions in service_commands.values())
 assert track == {"config": "tg-ws-proxy-rs", "init": "tg-ws-proxy-rs"}
@@ -56,7 +61,8 @@ grep -Fq "node.textContent = visible || _('Log is empty.')" "$VIEW" || fail 'log
 grep -Fq "node.textContent = _('Log is not available yet: %s').format(error.message)" "$VIEW" || fail 'log errors are not rendered as text'
 if grep -Fq 'dom.content(node, visible' "$VIEW"; then fail 'untrusted log output still reaches dom.content'; fi
 grep -Fq 'statusPollRegistered' "$VIEW" || fail 'service status poller is not guarded against duplicate registration'
-grep -Fq "fs.exec('/etc/init.d/tg-ws-proxy-rs', [action])" "$VIEW" || fail 'service controls do not use the scoped init script'
+grep -Fq "const INIT = '/etc/init.d/tg-ws-proxy-rs';" "$VIEW" || fail 'service controls do not use the scoped init script'
+grep -Fq "fs.exec(INIT, [action])" "$VIEW" || fail 'service controls do not use the scoped init script'
 grep -Fq "const BINARY = '/usr/bin/tg-ws-proxy-rs';" "$VIEW" || fail 'version probe does not ask the -rs binary'
 grep -Fq "fs.exec(BINARY, ['--version'])" "$VIEW" || fail 'installed version is not shown'
 grep -Fq "fs.exec('/bin/netstat', ['-lnt'])" "$VIEW" || fail 'a port held by another program is not diagnosed'

@@ -1,5 +1,7 @@
 config tg-ws-proxy-rs 'main'
 	option enabled '0'
+	option transparent '0'
+	list transparent_interface 'br-lan'
 	option host '0.0.0.0'
 	option port '1443'
 	option secret ''

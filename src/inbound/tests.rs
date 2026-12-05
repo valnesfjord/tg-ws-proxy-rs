@@ -13,7 +13,7 @@ async fn routing_detects_a_fin_behind_queued_data_without_consuming_it() {
     drop(client);
     tokio::time::timeout(
         Duration::from_secs(5),
-        reader.wait_for_disconnect(Duration::ZERO),
+        reader.wait_for_disconnect(Duration::ZERO, false),
     )
     .await
     .unwrap();
