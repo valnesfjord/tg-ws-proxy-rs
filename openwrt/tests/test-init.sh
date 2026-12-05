@@ -78,6 +78,7 @@ logger() { EVENTS+=("logger:$*"); }
 # shellcheck source=/dev/null
 source "$INIT"
 capabilities_available() { [[ "$TEST_BIND_CAP_AVAILABLE" == 1 ]]; }
+prepare_transparent() { EVENTS+=("prepare:transparent"); }
 
 has_event() {
     local expected="$1" item
@@ -299,6 +300,26 @@ CFG[main.outbound_mark]=0x100
 CFG[main.port]=1443
 if start_service || has_event 'open:tg-ws-proxy-rs.main'; then
     printf 'FAIL: service marked traffic without capability profile\n' >&2; exit 1
+fi
+
+EVENTS=(); ENVS=(); CFG=(); LISTS=()
+CFG[main.enabled]=1
+CFG[main.transparent]=1
+CFG[main.socks_enabled]=1
+CFG[main.listen_faketls_domain]=example.org
+LISTS[main.transparent_interface]=$'br-lan\nbr-guest'
+LISTS[main.socks_dc]='-2:149.154.167.222'
+TEST_UID=32768 TEST_GID=32768 TEST_GROUP_GID=32768 TEST_GROUPS=32768 TEST_BIND_CAP_AVAILABLE=1
+start_service
+has_event 'prepare:transparent'
+has_event 'set:capabilities:/etc/capabilities/tg-ws-proxy-rs-transparent.json'
+has_env 'TG_TRANSPARENT=true'
+has_env 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
+has_env 'TG_TRANSPARENT_INTERFACE=br-lan,br-guest'
+has_env 'TG_SOCKS_DC=-2:149.154.167.222'
+if has_env 'TG_SOCKS_ENABLED=true' || has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.org'; then
+    printf 'FAIL: transparent service enabled a second listener\n' >&2
+    exit 1
 fi
 
 printf 'PASS: init/UCI mapping\n'

@@ -353,19 +353,87 @@ pub(crate) fn serve_session(
 
 async fn select_bridge(
     label: SocketAddr,
-    session: Session,
+    mut session: Session,
     config: Arc<Config>,
     pool: Arc<WsPool>,
     runtime: Arc<Runtime>,
 ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
-    let dc_id = u32::from(session.dc_idx.unsigned_abs());
-    let is_media = session.dc_idx < 0;
+    #[cfg(target_os = "linux")]
+    let mut intercepted = session.intercepted.take();
+    #[cfg(target_os = "linux")]
+    let header_len = intercepted.as_ref().map_or(0, |client| client.header.len());
+    #[cfg(target_os = "linux")]
+    let mut tried_tcp = false;
+    #[cfg(target_os = "linux")]
+    if let Some(intercepted) = &mut intercepted {
+        use crate::transparent::relay;
+
+        let destination = intercepted.destination;
+        let timeout = Duration::from_secs(config.tcp_fallback_timeout);
+        let Some(transport) = &session.transport else {
+            let allows_tcp = |is_media| {
+                config
+                    .forced_upstreams(is_media)
+                    .is_none_or(|tiers| tiers.contains(&UpstreamTier::Tcp))
+            };
+            if !intercepted.dc_idx.map_or_else(
+                || allows_tcp(false) && allows_tcp(true),
+                |dc| allows_tcp(dc < 0),
+            ) {
+                return None;
+            }
+            session
+                .reader
+                .replay(std::mem::take(&mut intercepted.header), 0);
+            return Some(Box::pin(relay::dial_and_relay(
+                label,
+                destination,
+                session.reader,
+                session.writer,
+                runtime,
+                timeout,
+            )));
+        };
+        if config.forced_upstreams(transport.dc_idx < 0).is_none()
+            && let Some(health) = &runtime.transparent
+            && health.observe(destination, transport.dc_idx)
+        {
+            tried_tcp = true;
+            let result =
+                relay::connect(destination, &runtime, timeout.min(Duration::from_secs(2))).await;
+            if let Ok(mut remote) = result
+                && let Ok((sent, first)) =
+                    relay::first_reply(&mut remote, &mut session.reader, &mut intercepted.header)
+                        .await
+            {
+                debug!(%label, %destination, "using confirmed transparent TCP");
+                session
+                    .reader
+                    .replay(std::mem::take(&mut intercepted.header), sent);
+                return Some(Box::pin(relay::relay(
+                    label,
+                    destination,
+                    session.reader,
+                    session.writer,
+                    remote,
+                    sent,
+                    first,
+                )));
+            }
+            health.tcp_failed(destination);
+            info!(%label, %destination, "transparent TCP failed before reply; trying the upstream ladder");
+        }
+    }
+
+    let transport = session.transport.take()?;
+    let dc_id = u32::from(transport.dc_idx.unsigned_abs());
+    let is_media = transport.dc_idx < 0;
     debug!(
         "[{}] handshake ok: DC{}{} proto={:?}",
         label,
         dc_id,
         media_tag(is_media),
-        session.proto
+        transport.proto
     );
 
     let route = Route {
@@ -377,27 +445,57 @@ async fn select_bridge(
         dc: dc_id,
         is_media,
         media: media_tag(is_media),
-        dc_idx: session.dc_idx,
-        proto: session.proto,
+        dc_idx: transport.dc_idx,
+        proto: transport.proto,
+        #[cfg(target_os = "linux")]
+        intercepted_tcp: intercepted
+            .as_ref()
+            .map(|session| (session.destination, tried_tcp)),
     };
     let flush_grace = route
         .timeouts
         .ws_connect
         .max(route.timeouts.cf_connect)
         .max(route.timeouts.upstream_connect);
+    #[cfg(target_os = "linux")]
+    let header = intercepted.map(|session| session.header);
+    #[cfg(target_os = "linux")]
+    let buffered = header
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > header_len);
+    #[cfg(not(target_os = "linux"))]
+    let buffered = false;
     let upstream = tokio::select! {
         upstream = select_upstream(&route, runtime.direct_dc_target(&config, dc_id)) => upstream?,
-        _ = session.reader.wait_for_disconnect(flush_grace) => {
+        _ = session.reader.wait_for_disconnect(flush_grace, buffered) => {
             debug!("[{}] DC{}{} client disconnected during upstream setup", label, dc_id, route.media);
             return None;
         }
     };
 
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = header {
+        if let Upstream::TransparentTcp(destination) = upstream {
+            session.reader.replay(bytes, 0);
+            return Some(Box::pin(crate::transparent::relay::dial_and_relay(
+                label,
+                destination,
+                session.reader,
+                session.writer,
+                Arc::clone(&runtime),
+                route.timeouts.tcp_fallback,
+            )));
+        }
+        if bytes.len() > header_len {
+            session.reader.replay(bytes, header_len);
+        }
+    }
+
     // Whatever the inbound, the Telegram side is keyed the same way; built
     // after the ladder so these ciphers are not held across it.
-    let relay_init = generate_relay_init(session.proto, session.dc_idx);
+    let relay_init = generate_relay_init(transport.proto, transport.dc_idx);
     let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
-    let (clt_dec, clt_enc) = match session.obfuscation {
+    let (clt_dec, clt_enc) = match transport.obfuscation {
         Some((dec, enc)) => (Some(dec), Some(enc)),
         None => (None, None),
     };
@@ -414,7 +512,7 @@ async fn select_bridge(
                 tg_enc,
                 tg_dec,
             },
-            proto: session.proto,
+            proto: transport.proto,
             dc: dc_id,
             is_media,
             tcp_connect_timeout: route.timeouts.tcp_fallback,
@@ -441,6 +539,8 @@ enum Upstream {
     Mtproto(UpstreamConnection),
     /// Last resort: a direct TCP connection to this Telegram DC IP.
     Tcp(String),
+    #[cfg(target_os = "linux")]
+    TransparentTcp(SocketAddr),
 }
 
 struct BridgeDispatch {
@@ -550,6 +650,10 @@ fn bridge_selected(
             )
             .await;
         }),
+        #[cfg(target_os = "linux")]
+        Upstream::TransparentTcp(_) => {
+            unreachable!("transparent TCP relays the original transport")
+        }
     }
 }
 
@@ -588,6 +692,8 @@ struct Route<'a> {
     media: &'static str,
     dc_idx: i16,
     proto: ProtoTag,
+    #[cfg(target_os = "linux")]
+    intercepted_tcp: Option<(SocketAddr, bool)>,
 }
 
 /// Walk the fallback ladder and return the upstream to bridge, or `None` when
@@ -621,7 +727,7 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
         return route
             .fallback_chain(dst, reason)
             .await
-            .or_else(|| fallback.map(|ip| route.tcp_fallback(ip, reason)));
+            .or_else(|| fallback.and_then(|ip| route.tcp_fallback(ip, reason)));
     };
 
     // ── An IP that just timed out is stepped over ────────────────────────
@@ -665,15 +771,13 @@ async fn select_upstream(route: &Route<'_>, target_ip: Option<&str>) -> Option<U
         // The re-probe above was the last thing left to try: every other tier
         // already failed on the way in, and nothing since then can have
         // revived them.
-        return Some(route.tcp_last_resort(target_ip, reason));
+        return route.tcp_last_resort(target_ip, reason);
     }
 
-    Some(
-        route
-            .fallback_chain(target_ip, reason)
-            .await
-            .unwrap_or_else(|| route.tcp_last_resort(target_ip, reason)),
-    )
+    route
+        .fallback_chain(target_ip, reason)
+        .await
+        .or_else(|| route.tcp_last_resort(target_ip, reason))
 }
 
 impl Route<'_> {
@@ -807,7 +911,7 @@ impl Route<'_> {
                         );
                         continue;
                     };
-                    return Some(self.tcp_fallback(dst, "pinned"));
+                    return self.tcp_fallback(dst, "pinned");
                 }
             }
         }
@@ -1056,18 +1160,24 @@ impl Route<'_> {
     }
 
     async fn cf_proxy_tier(&self, reason: &str) -> Option<Upstream> {
+        #[cfg(target_os = "linux")]
+        let ranked = self
+            .runtime
+            .transparent
+            .as_ref()
+            .and_then(|health| health.domains(self.dc_idx, self.config));
+        #[cfg(target_os = "linux")]
+        let domains = ranked.as_deref().unwrap_or(&self.config.cf_domains);
+        #[cfg(not(target_os = "linux"))]
+        let domains = &self.config.cf_domains;
         if self.is_media
             && !self.config.no_h2
             && !self.config.cf_disable_tls
             && self.runtime.fallback_ip(self.dc).is_some()
         {
-            let first = balance_offset(
-                &self.config.cf_domains,
-                self.config.cf_balance,
-                &CF_BALANCE_COUNTER,
-            );
+            let first = balance_offset(domains, self.config.cf_balance, &CF_BALANCE_COUNTER);
             let attempt = async {
-                for zone in domain_order(&self.config.cf_domains, first) {
+                for zone in domain_order(domains, first) {
                     let host = cf_record(self.dc, zone);
                     match self
                         .runtime
@@ -1098,7 +1208,7 @@ impl Route<'_> {
                 return Some(upstream);
             }
         }
-        self.cf_proxy(reason).await.map(|ws| Upstream::Ws {
+        self.cf_proxy(reason, domains).await.map(|ws| Upstream::Ws {
             ws,
             framing: WsFraming::Packets,
         })
@@ -1113,16 +1223,12 @@ impl Route<'_> {
     /// `--cf-balance`/`--default-domains`) blocked *all* of them for the whole
     /// cooldown window, forcing every connection in that window down into the
     /// fronting/TCP fallback instead.
-    async fn cf_proxy(&self, reason: &str) -> Option<TgWsStream> {
-        if self.config.cf_domains.is_empty() {
+    async fn cf_proxy(&self, reason: &str, domains: &[String]) -> Option<TgWsStream> {
+        if domains.is_empty() {
             return None;
         }
 
-        let first_domain = balance_offset(
-            &self.config.cf_domains,
-            self.config.cf_balance,
-            &CF_BALANCE_COUNTER,
-        );
+        let first_domain = balance_offset(domains, self.config.cf_balance, &CF_BALANCE_COUNTER);
 
         if let Some((ws, domain)) = self
             .pool
@@ -1139,12 +1245,12 @@ impl Route<'_> {
 
         debug!(
             "[{}] DC{}{} {} → trying CF proxy via {:?}",
-            self.label, self.dc, self.media, reason, self.config.cf_domains
+            self.label, self.dc, self.media, reason, domains
         );
 
         let (ws, domain, _all_redirects) = connect_cf_ws_for_dc_with_outbound_ordered(
             self.dc,
-            &self.config.cf_domains,
+            domains,
             self.is_media,
             self.config.skip_tls_verify,
             self.timeouts.cf_connect,
@@ -1169,7 +1275,7 @@ impl Route<'_> {
                     CfTier::Proxy,
                     "",
                     &domain,
-                    &self.config.cf_domains,
+                    domains,
                     &CF_BALANCE_COUNTER,
                 ));
             }
@@ -1382,19 +1488,30 @@ impl Route<'_> {
     /// only reached after that override failed, and on the paths that get here
     /// it failed by timing out — the one signal that says the address itself
     /// is unreachable.
-    fn tcp_last_resort(&self, target_ip: &str, reason: &str) -> Upstream {
+    fn tcp_last_resort(&self, target_ip: &str, reason: &str) -> Option<Upstream> {
         let dst = self.runtime.fallback_ip(self.dc).unwrap_or(target_ip);
 
         self.tcp_fallback(dst, reason)
     }
 
-    fn tcp_fallback(&self, dst: &str, reason: &str) -> Upstream {
+    fn tcp_fallback(&self, dst: &str, reason: &str) -> Option<Upstream> {
+        #[cfg(target_os = "linux")]
+        if let Some((destination, already_tried)) = self.intercepted_tcp {
+            if already_tried {
+                return None;
+            }
+            info!(
+                "[{}] DC{}{} {} → transparent TCP {}",
+                self.label, self.dc, self.media, reason, destination
+            );
+            return Some(Upstream::TransparentTcp(destination));
+        }
         info!(
             "[{}] DC{}{} {} → TCP fallback {}:443",
             self.label, self.dc, self.media, reason, dst
         );
 
-        Upstream::Tcp(dst.to_string())
+        Some(Upstream::Tcp(dst.to_string()))
     }
 }
 
@@ -1821,7 +1938,7 @@ async fn bridge_tcp(
                 return;
             }
         },
-        _ = reader.wait_for_disconnect(connect_timeout) => return,
+        _ = reader.wait_for_disconnect(connect_timeout, false) => return,
     };
 
     let _ = remote.set_nodelay(true);

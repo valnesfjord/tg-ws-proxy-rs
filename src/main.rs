@@ -37,7 +37,29 @@ async fn main() {
     }
     init_logging(&config);
 
-    match server::run(config, std::future::pending()).await {
+    #[cfg(target_os = "linux")]
+    let result = if config.transparent && !config.check {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            eprintln!("cannot register transparent proxy shutdown signals");
+            std::process::exit(1);
+        };
+        server::run(config, async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+        .await
+    } else {
+        server::run(config, std::future::pending()).await
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = server::run(config, std::future::pending()).await;
+    match result {
         Ok(()) => {}
         Err(RunError::CheckFailed) => std::process::exit(1),
         Err(RunError::InvalidOutbound(e)) => {

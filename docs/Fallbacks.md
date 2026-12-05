@@ -17,6 +17,27 @@ own; the whole order can also be [pinned per traffic class](#pinning-the-tier-or
 A small pool of pre-connected WebSocket connections is kept per DC
 (`--pool-size`) so later clients skip the handshake latency.
 
+## Transparent mode
+
+`--transparent` uses this same ladder for intercepted Telegram connections.
+An unpinned connection can try TCP first when a recent MTProto probe confirmed
+that exact destination IP and port. The proxy waits up to two seconds for the
+first TCP response once it starts forwarding the request. Before that response
+it can carry up to 4 KiB of already-read client data into the normal ladder.
+Once a response arrives or the buffer fills, the stream continues over TCP.
+The terminal TCP route also uses the original destination and is used only
+when that connection has yet to try TCP.
+
+The early TCP attempt is available to unpinned traffic. Pins apply in their
+listed order and `tcp` remains terminal. For a stream whose DC class is
+unknown, both classes must allow TCP for the stream to go to its original
+destination. For a bare transparent configuration the community CF pool
+supplies fallback candidates. Configured Worker, CF proxy and MTProto proxy
+settings use the usual ladder. Probes rank community domains separately by
+DC and media class. Explicit domain order and `--cf-balance` take priority.
+
+See [OpenWrt and Linux setup](OpenWrtPackage.md#transparent-telegram).
+
 ## Pinning the tier order per traffic class
 
 Every client handshake says whether it wants a **media DC** (negative DC index)

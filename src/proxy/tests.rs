@@ -342,6 +342,8 @@ fn ladder_route<'a>(
         media: media_tag(false),
         dc_idx: dc as i16,
         proto: ProtoTag::Intermediate,
+        #[cfg(target_os = "linux")]
+        intercepted_tcp: None,
     }
 }
 

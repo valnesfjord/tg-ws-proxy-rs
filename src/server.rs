@@ -125,17 +125,28 @@ pub async fn run_with_listen(
     on_listen: impl FnOnce(ListenInfo) + Send,
 ) -> Result<(), RunError> {
     install_crypto_provider();
+    if config.transparent {
+        inbound::planned(&config).map_err(RunError::InvalidListenAddress)?;
+    }
 
     let outbound = config
         .outbound_connector()
         .map_err(RunError::InvalidOutbound)?;
-    let runtime = Arc::new(
-        Runtime::new(outbound)
-            .with_cf_ips(config.cf_ips.clone())
-            .with_cf_http_fallback(config.cf_http_fallback)
-            .with_cf_fail_cooldown(Duration::from_secs(config.cf_fail_cooldown))
-            .with_fronting(config.fronting_domain.clone()),
-    );
+    let runtime = Runtime::new(outbound)
+        .with_cf_ips(config.cf_ips.clone())
+        .with_cf_http_fallback(config.cf_http_fallback)
+        .with_cf_fail_cooldown(Duration::from_secs(config.cf_fail_cooldown))
+        .with_fronting(config.fronting_domain.clone());
+    #[cfg(target_os = "linux")]
+    let runtime = if config.transparent {
+        let mut runtime = runtime;
+        runtime.transparent = Some(crate::transparent::Health::new(config.cf_domains.len()));
+        config.default_domains |= config.transparent_default_domains();
+        runtime
+    } else {
+        runtime
+    };
+    let runtime = Arc::new(runtime);
 
     tokio::pin!(shutdown);
 
@@ -148,7 +159,14 @@ pub async fn run_with_listen(
     // A failed fetch serves from the built-in list and, once serving, keeps
     // retrying in the background — see `default_domains::refetch_delays`.
     let mut refetch_onto = None;
-    if config.default_domains {
+    if config.default_domains && config.transparent && !config.check {
+        // The router can boot before WAN or DNS is ready. Start serving with
+        // the embedded list and let the existing refresh task replace it.
+        refetch_onto = Some(config.cf_domains.clone());
+        config
+            .cf_domains
+            .extend(default_domains::fallback_domains());
+    } else if config.default_domains {
         info!("Fetching default CF proxy domain list from GitHub…");
         let fetched = tokio::select! {
             _ = &mut shutdown => {
@@ -211,6 +229,13 @@ pub async fn run_with_listen(
     // check runs after the bind below instead, against the listener this
     // process serves on.
     if config.check && !config.check_listener {
+        #[cfg(target_os = "linux")]
+        if config.transparent {
+            return tokio::select! {
+                _ = &mut shutdown => Ok(()),
+                ok = crate::transparent::check(&config, &runtime) => if ok { Ok(()) } else { Err(RunError::CheckFailed) },
+            };
+        }
         let all_ok = tokio::select! {
             _ = &mut shutdown => return Ok(()),
             all_ok = check::run_check_with_outbound(&config, runtime.outbound(), None) => all_ok,
@@ -223,19 +248,60 @@ pub async fn run_with_listen(
     }
 
     // ── Bind the server socket ────────────────────────────────────────────
-    let bind_host = config.bind_host();
+    let bind_host = if config.transparent {
+        String::new()
+    } else {
+        config.bind_host()
+    };
     let mut listeners = Vec::new();
     for plan in inbound::planned(&config).map_err(RunError::InvalidListenAddress)? {
         let addr = plan.addr;
-        listeners.push(
-            plan.bind()
-                .await
-                .map_err(|source| RunError::Bind { addr, source })?,
-        );
+        #[cfg(target_os = "linux")]
+        if config.transparent
+            && addr.is_ipv6()
+            && std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6")
+                .is_ok_and(|value| value.trim() == "1")
+        {
+            info!("IPv6 is disabled on loopback; intercepting IPv4 Telegram connections");
+            continue;
+        }
+        match plan.bind().await {
+            Ok(listener) => listeners.push(listener),
+            #[cfg(target_os = "linux")]
+            Err(error)
+                if config.transparent
+                    && addr.is_ipv6()
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                    ) =>
+            {
+                info!("IPv6 is unavailable; intercepting IPv4 Telegram connections");
+            }
+            Err(source) => return Err(RunError::Bind { addr, source }),
+        }
     }
     // `planned` puts MTProto first.
     let bound_addr = listeners[0].addr();
     let mtproto_links = listeners[0].links(&config);
+    #[cfg(target_os = "linux")]
+    let transparent = if config.transparent {
+        let pick = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+            .map_err(|source| RunError::Bind {
+                addr: bound_addr,
+                source,
+            })?;
+        let ipv6 = listeners.iter().any(|listener| listener.addr().is_ipv6());
+        let firewall = crate::transparent::Firewall::install(&config, ipv6)
+            .await
+            .map_err(|source| RunError::Bind {
+                addr: bound_addr,
+                source,
+            })?;
+        Some((firewall, pick))
+    } else {
+        None
+    };
     let mut socks_addr = None;
     for listener in &listeners[1..] {
         let bound = listener.addr();
@@ -281,9 +347,6 @@ pub async fn run_with_listen(
     };
 
     // ── Print startup banner ──────────────────────────────────────────────
-    let secret = config.primary_secret();
-
-    let link_host = config.link_host();
     let (tg_link, extra_links) = match mtproto_links.split_first() {
         Some((first, rest)) => (first.url.clone(), rest),
         None => (String::new(), &[][..]),
@@ -295,8 +358,15 @@ pub async fn run_with_listen(
         env!("CARGO_PKG_VERSION")
     );
     info!("  Listening on   {}", bound_addr);
-    info!("  Secret:        {}", secret);
-    if let Some(domain) = config.listen_faketls_domain() {
+    if !config.transparent {
+        info!("  Secret:        {}", config.primary_secret());
+    }
+    if config.transparent {
+        info!(
+            "  Inbound mode:   transparent TCP on {}",
+            config.transparent_interface.join(", ")
+        );
+    } else if let Some(domain) = config.listen_faketls_domain() {
         info!("  Inbound mode:   FakeTLS ee (SNI: {})", domain);
     } else {
         info!("  Inbound mode:   padded MTProto dd");
@@ -410,30 +480,33 @@ pub async fn run_with_listen(
         max_connections, fd_limit
     );
     info!("{}", "=".repeat(60));
-    info!("  Telegram proxy link (use this on all devices):");
-    info!("    {}", tg_link);
-    if !extra_links.is_empty() {
-        info!("  Additional per-user proxy links:");
-        for link in extra_links {
-            info!("    {}", link.url);
+    if !config.transparent {
+        let link_host = config.link_host();
+        info!("  Telegram proxy link (use this on all devices):");
+        info!("    {}", tg_link);
+        if !extra_links.is_empty() {
+            info!("  Additional per-user proxy links:");
+            for link in extra_links {
+                info!("    {}", link.url);
+            }
         }
-    }
 
-    if link_host != bind_host {
-        info!(
-            "  ℹ  Link uses auto-detected IP {}. \
+        if link_host != bind_host {
+            info!(
+                "  ℹ  Link uses auto-detected IP {}. \
              Use --link-ip <IP> to override.",
-            link_host
-        );
-    } else if matches!(bind_host.as_str(), "127.0.0.1" | "::1") {
-        warn!(
-            "  ⚠  Link shows {} — only the local machine can use this link. \
+                link_host
+            );
+        } else if matches!(bind_host.as_str(), "127.0.0.1" | "::1") {
+            warn!(
+                "  ⚠  Link shows {} — only the local machine can use this link. \
              Run with --host 0.0.0.0 (or --link-ip <router-LAN-IP>) \
              so other devices on the network can connect.",
-            bind_host
-        );
+                bind_host
+            );
+        }
+        info!("{}", "=".repeat(60));
     }
-    info!("{}", "=".repeat(60));
 
     on_listen(ListenInfo {
         addr: bound_addr,
@@ -453,6 +526,16 @@ pub async fn run_with_listen(
     // Connections take their settings from here, so a re-fetched domain list
     // reaches every connection accepted after it lands.
     let (config_tx, config_rx) = watch::channel(Arc::clone(&config));
+    #[cfg(target_os = "linux")]
+    let transparent = transparent.map(|(firewall, pick)| {
+        let monitor = tokio::spawn(crate::transparent::monitor(
+            config_rx.clone(),
+            Arc::clone(&runtime),
+            pick,
+            firewall.status_path(),
+        ));
+        (firewall, AbortOnDrop(monitor))
+    });
     let _refetch = match refetch_onto {
         Some(own_domains) if !config.check => Some(AbortOnDrop(tokio::spawn(refetch_domains(
             config_tx,
@@ -571,6 +654,15 @@ pub async fn run_with_listen(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some((firewall, mut monitor)) = transparent {
+        monitor.0.abort();
+        let _ = (&mut monitor.0).await;
+        firewall.remove().await.map_err(|source| RunError::Bind {
+            addr: bound_addr,
+            source,
+        })?;
+    }
     if let Some(all_ok) = check_ok {
         return if all_ok {
             Ok(())

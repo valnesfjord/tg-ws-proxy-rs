@@ -99,6 +99,13 @@ binary, without the LuCI package. See
 
 Or use the `tg://proxy?...` link that is printed on startup.
 
+## Transparent Telegram on Linux and OpenWrt
+
+Enable **Transparent Telegram mode** in LuCI to intercept Telegram TCP from
+selected LAN devices. On Linux, run `sudo tg-ws-proxy --transparent
+--transparent-interface br-lan`. Telegram clients can connect directly with
+their app proxy turned off. See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram).
+
 ## Optional SOCKS5 input / Forkop
 
 Enable `--socks-enabled` (or **Enable SOCKS5 input** in LuCI) to expose a separate

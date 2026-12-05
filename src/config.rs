@@ -195,6 +195,19 @@ pub struct Config {
     #[arg(long, env = "TG_HOST")]
     pub host: Option<String>,
 
+    /// Intercept LAN connections to Telegram DCs with TPROXY (Linux only).
+    #[arg(long, env = "TG_TRANSPARENT", conflicts_with_all = ["socks_enabled", "listen_faketls_domain", "check_listener"])]
+    pub transparent: bool,
+
+    /// LAN interfaces for --transparent. Repeat or supply a comma-separated list.
+    #[arg(
+        long,
+        env = "TG_TRANSPARENT_INTERFACE",
+        value_delimiter = ',',
+        default_value = "br-lan"
+    )]
+    pub transparent_interface: Vec<String>,
+
     /// Enable a separate, unauthenticated Telegram-only SOCKS5 listener.
     #[arg(long, env = "TG_SOCKS_ENABLED")]
     pub socks_enabled: bool,
@@ -972,6 +985,16 @@ impl Config {
         } else {
             None
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn transparent_default_domains(&self) -> bool {
+        self.transparent
+            && self.cf_domains.is_empty()
+            && self.cf_worker_domains.is_empty()
+            && self.mtproto_proxies.is_empty()
+            && self.forced_upstreams(false).is_none()
+            && self.forced_upstreams(true).is_none()
     }
 
     /// Refuse to start when a pinned tier has nothing configured behind it.

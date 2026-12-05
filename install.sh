@@ -809,6 +809,8 @@ rollback() {
 		/etc/capabilities/tg-ws-proxy-rs.json \
 		/etc/capabilities/tg-ws-proxy-rs-mark.json \
 		/etc/capabilities/tg-ws-proxy-rs-mark-bind.json \
+		/etc/capabilities/tg-ws-proxy-rs-transparent.json \
+		/etc/capabilities/tg-ws-proxy-rs-transparent-bind.json \
 		/usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/ucitrack/luci-app-tg-ws-proxy-rs.json \
@@ -833,9 +835,15 @@ listener_ready() {
 
 wait_ready() {
 	port="$(uci -q get tg-ws-proxy-rs.main.port)"; [ -n "$port" ] || port=1443
+	transparent="$(uci -q get tg-ws-proxy-rs.main.transparent)"
 	i=0
 	while [ "$i" -lt 15 ]; do
-		service_control status >/dev/null 2>&1 && listener_ready "$port" && return 0
+		if service_control status >/dev/null 2>&1 && listener_ready "$port"; then
+			case "$transparent" in
+				1|true|yes|on|enabled) service_control transparent_ready >/dev/null 2>&1 && return 0 ;;
+				*) return 0 ;;
+			esac
+		fi
 		i=$((i + 1)); sleep 1
 	done
 	return 1
@@ -1439,6 +1447,8 @@ main() {
 		/etc/capabilities/tg-ws-proxy-rs.json \
 		/etc/capabilities/tg-ws-proxy-rs-mark.json \
 		/etc/capabilities/tg-ws-proxy-rs-mark-bind.json \
+		/etc/capabilities/tg-ws-proxy-rs-transparent.json \
+		/etc/capabilities/tg-ws-proxy-rs-transparent-bind.json \
 		/etc/config/tg-ws-proxy-rs \
 		/usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json \

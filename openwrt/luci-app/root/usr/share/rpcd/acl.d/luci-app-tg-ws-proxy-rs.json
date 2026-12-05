@@ -7,7 +7,8 @@
 				"/sbin/logread -e tg-ws-proxy-rs": [ "exec" ],
 				"/usr/bin/tg-ws-proxy-rs --version": [ "exec" ],
 				"/usr/bin/tg-ws-proxy-rs --print-links *": [ "exec" ],
-				"/bin/netstat -lnt": [ "exec" ]
+				"/bin/netstat -lnt": [ "exec" ],
+				"/var/run/tg-ws-proxy-rs/transparent.json": [ "read" ]
 			},
 			"ubus": {
 				"service": [ "list" ]
@@ -18,7 +19,8 @@
 			"file": {
 				"/etc/init.d/tg-ws-proxy-rs restart": [ "exec" ],
 				"/etc/init.d/tg-ws-proxy-rs start": [ "exec" ],
-				"/etc/init.d/tg-ws-proxy-rs stop": [ "exec" ]
+				"/etc/init.d/tg-ws-proxy-rs stop": [ "exec" ],
+				"/etc/init.d/tg-ws-proxy-rs pick": [ "exec" ]
 			},
 			"uci": [ "tg-ws-proxy-rs" ]
 		}

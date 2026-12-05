@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use super::{ClientReader, ClientWriter, Inbound, Link, Reject, Session};
+use super::{ClientReader, ClientWriter, Inbound, Link, MtprotoTransport, Reject, Session};
 use crate::config::Config;
 use crate::crypto::{AesCtr256, ProtoTag, apply_keystream, build_raw_ciphers, make_cipher};
 use crate::inbound;
@@ -56,7 +56,7 @@ fn is_production_dc(dc: i16) -> bool {
 // media IPv6 addresses only arrive via help.getConfig, so they are not here.
 // Exact destination addresses, not whole Telegram subnets: a subnet may host
 // multiple DCs. Unknown/new/CDN endpoints need an explicit --socks-dc mapping.
-const DC_IPS: &[(i16, IpAddr)] = &[
+pub(crate) const DC_IPS: &[(i16, IpAddr)] = &[
     (1, v4(149, 154, 175, 50)),
     (1, v4(149, 154, 175, 51)),
     (1, v4(149, 154, 175, 53)),
@@ -126,7 +126,7 @@ const fn v6(a: u16, b: u16, c: u16) -> IpAddr {
 /// The exact map above lags behind the addresses `help.getConfig` hands out;
 /// a destination missing from it but inside these is still Telegram, and is
 /// routed by the DC its transport header names.
-const TELEGRAM_RANGES: &[(IpAddr, u8)] = &[
+pub(crate) const TELEGRAM_RANGES: &[(IpAddr, u8)] = &[
     (v4(91, 108, 56, 0), 22),
     (v4(91, 108, 4, 0), 22),
     (v4(91, 108, 8, 0), 22),
@@ -143,7 +143,7 @@ const TELEGRAM_RANGES: &[(IpAddr, u8)] = &[
     (v6(0x2a0a, 0xf280, 0), 32),
 ];
 
-fn is_telegram(ip: IpAddr) -> bool {
+pub(crate) fn is_telegram(ip: IpAddr) -> bool {
     TELEGRAM_RANGES.iter().any(|&(net, len)| match (net, ip) {
         (IpAddr::V4(net), IpAddr::V4(ip)) => {
             u32::from(net) >> (32 - len) == u32::from(ip) >> (32 - len)
@@ -155,7 +155,7 @@ fn is_telegram(ip: IpAddr) -> bool {
     })
 }
 
-fn destination_dc(ip: IpAddr, config: &Config) -> Option<i16> {
+pub(crate) fn destination_dc(ip: IpAddr, config: &Config) -> Option<i16> {
     config
         .socks_dc
         .iter()
@@ -295,33 +295,90 @@ async fn negotiate(stream: &mut TcpStream, config: &Config) -> io::Result<(IpAdd
 }
 
 /// The MTProto transport header that follows CONNECT.
-struct Transport {
-    proto: ProtoTag,
+pub(super) struct Transport {
+    pub(super) proto: ProtoTag,
     /// The client's obfuscation as `(decrypt, encrypt)`, if it is obfuscated.
-    obfuscation: Option<(AesCtr256, AesCtr256)>,
+    pub(super) obfuscation: Option<(AesCtr256, AesCtr256)>,
     /// The production DC an obfuscated header names, if it names one.
-    named_dc: Option<i16>,
+    pub(super) named_dc: Option<i16>,
 }
 
-async fn read_transport(stream: &mut TcpStream) -> io::Result<Transport> {
+pub(super) struct TransportHeader {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl TransportHeader {
+    pub(super) fn new() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    async fn read_to(&mut self, stream: &mut TcpStream, end: usize) -> io::Result<()> {
+        while self.len < end {
+            let n = stream.read(&mut self.bytes[self.len..end]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.len += n;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn read_transport(
+    stream: &mut TcpStream,
+    header: &mut TransportHeader,
+    allow_opaque: bool,
+) -> io::Result<Transport> {
     let plain = |proto| Transport {
         proto,
         obfuscation: None,
         named_dc: None,
     };
-    let mut header = [0; 64];
-    stream.read_exact(&mut header[..1]).await?;
-    if header[0] == 0xef {
+    header.read_to(stream, 1).await?;
+    if header.bytes[0] == 0xef {
         return Ok(plain(ProtoTag::Abridged));
     }
-    stream.read_exact(&mut header[1..4]).await?;
-    if let Some(proto) = ProtoTag::from_bytes(&header[..4]) {
+    header.read_to(stream, 4).await?;
+    if let Some(proto) = ProtoTag::from_bytes(&header.bytes[..4]) {
         return Ok(plain(proto));
     }
-    stream.read_exact(&mut header[4..]).await?;
-    let mut decrypted = header;
+    if allow_opaque
+        && matches!(
+            &header.bytes[..4],
+            [0x16, 0x03, 0..=4, 0..=0x40]
+                | b"GET "
+                | b"POST"
+                | b"HEAD"
+                | b"OPTI"
+                | b"CONN"
+                | b"PUT "
+                | b"DELE"
+                | b"PATC"
+        )
+    {
+        return Err(invalid("plain HTTP or TLS"));
+    }
+    if allow_opaque {
+        header.read_to(stream, 8).await?;
+        // Full starts with sequence number zero. Obfuscated2 forbids
+        // that byte pattern in the same position of its header.
+        if header.bytes[4..8] == [0; 4] {
+            return Err(invalid("plain MTProto Full"));
+        }
+    }
+    header.read_to(stream, 64).await?;
+    let mut decrypted = header.bytes;
     apply_keystream(
-        &mut make_cipher(&header[8..40], &header[40..56]),
+        &mut make_cipher(&header.bytes[8..40], &header.bytes[40..56]),
         &mut decrypted,
     );
     let proto = ProtoTag::from_bytes(&decrypted[56..60]).ok_or_else(|| {
@@ -333,7 +390,7 @@ async fn read_transport(stream: &mut TcpStream) -> io::Result<Transport> {
     let named_dc = i16::from_le_bytes([decrypted[60], decrypted[61]]);
     Ok(Transport {
         proto,
-        obfuscation: Some(build_raw_ciphers(&header)),
+        obfuscation: Some(build_raw_ciphers(&header.bytes)),
         named_dc: is_production_dc(named_dc).then_some(named_dc),
     })
 }
@@ -367,7 +424,7 @@ impl Inbound for Socks5 {
         let (ip, mapped) = negotiate(&mut stream, config)
             .await
             .map_err(|error| rejected(peer, error))?;
-        let transport = read_transport(&mut stream)
+        let transport = read_transport(&mut stream, &mut TransportHeader::new(), false)
             .await
             .map_err(|error| rejected(peer, error))?;
         let dc_idx = match (mapped, transport.named_dc) {
@@ -399,13 +456,15 @@ impl Inbound for Socks5 {
             }
         };
         let (reader, writer) = stream.into_split();
-        Ok(Session {
-            reader: ClientReader::new(reader, None),
-            writer: ClientWriter::new(writer, false),
-            dc_idx,
-            proto: transport.proto,
-            obfuscation: transport.obfuscation,
-        })
+        Ok(Session::mtproto(
+            ClientReader::new(reader, None),
+            ClientWriter::new(writer, false),
+            MtprotoTransport {
+                dc_idx,
+                proto: transport.proto,
+                obfuscation: transport.obfuscation,
+            },
+        ))
     }
 
     /// A `socks5://` URL for a routing service on this machine, and — unless

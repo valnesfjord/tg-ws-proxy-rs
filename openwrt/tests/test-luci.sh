@@ -35,6 +35,7 @@ assert "/sbin/logread -e tg-ws-proxy-rs" in acl["read"]["file"]
 for probe in ("/usr/bin/tg-ws-proxy-rs --version", "/bin/netstat -lnt",
               "/usr/bin/tg-ws-proxy-rs --print-links *"):
     assert acl["read"]["file"].get(probe) == ["exec"], probe
+assert acl["read"]["file"]["/var/run/tg-ws-proxy-rs/transparent.json"] == ["read"]
 assert "list" in acl["read"]["ubus"]["service"]
 assert "rc" not in acl["write"].get("ubus", {})
 service_commands = acl["write"]["file"]
@@ -42,6 +43,7 @@ assert set(service_commands) == {
     "/etc/init.d/tg-ws-proxy-rs start",
     "/etc/init.d/tg-ws-proxy-rs restart",
     "/etc/init.d/tg-ws-proxy-rs stop",
+    "/etc/init.d/tg-ws-proxy-rs pick",
 }
 assert all(actions == ["exec"] for actions in service_commands.values())
 assert track == {"config": "tg-ws-proxy-rs", "init": "tg-ws-proxy-rs"}

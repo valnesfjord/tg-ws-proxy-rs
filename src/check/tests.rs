@@ -30,6 +30,9 @@ fn req_pq_multi_is_a_padded_intermediate_frame() {
         &[0u8; 8],
         "no session yet: auth_key_id is zero"
     );
+    let fractional_id = u32::from_le_bytes(frame[12..16].try_into().unwrap());
+    assert_ne!(fractional_id, 0);
+    assert_eq!(fractional_id & 3, 0);
 
     let body_len = u32::from_le_bytes(frame[20..24].try_into().unwrap()) as usize;
     assert_eq!(

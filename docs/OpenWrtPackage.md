@@ -16,9 +16,47 @@ The single package recipe declares `PKGARCH:=all`. OpenWrt 25.12's package
 backend converts that declaration to APK's native `noarch` metadata; the 24.10
 backend keeps IPK's `all` metadata.
 
-No installer or package script creates firewall rules or modifies
-HomeProxy/nftables. Listening-port exposure and outbound routing remain explicit
-administrator decisions.
+The installer and package hooks leave firewall policy to the administrator.
+Enabling [transparent Telegram](#transparent-telegram) starts the binary with
+permission to manage its own TPROXY table and policy routes.
+
+## Transparent Telegram
+
+Install `ip-full` and `kmod-nft-tproxy` from the router's firmware feed. The
+mode uses the `nft` command supplied by firewall4. In LuCI, enable
+**Transparent Telegram mode**, choose the incoming LAN devices (default
+`br-lan`), then Save & Apply. Turn off the proxy inside Telegram. The service
+uses the configured listen port and shows its last route measurements in LuCI.
+
+The equivalent Linux CLI is:
+
+```sh
+sudo tg-ws-proxy --transparent --transparent-interface br-lan
+```
+
+Use `TG_TRANSPARENT=true` and `TG_TRANSPARENT_INTERFACE=br-lan,br-guest` for
+service environments. List only devices whose clients should use the bridge.
+The process needs `CAP_NET_ADMIN` and JSON-capable `nft` and iproute2 commands.
+The selected LAN firewall zones must accept the intercepted traffic as input.
+UDP calls and traffic originating on the router follow the normal network path.
+
+The binary manages its own `inet tg_ws_proxy_rs` table, interception mark bit
+`0x20000000`, routing table and rule priority `10443`. An earlier policy that
+marks or destination-translates the connection takes precedence. The mode
+uses `/var/run/tg-ws-proxy-rs` for the process lock, firewall ownership and
+route status. The OpenWrt service prepares that directory for its dedicated
+user. A failed apply is rolled back. After an abrupt exit, the next start
+removes the previous instance's objects. New connections bypass the table
+while the transparent socket is absent.
+
+Run `tg-ws-proxy --transparent --check` to measure without binding or changing
+the firewall, or `/etc/init.d/tg-ws-proxy-rs pick` to refresh a running OpenWrt
+instance. See [route selection](Fallbacks.md#transparent-mode) for the TCP
+shortcut and how manual pins interact with it.
+
+On a Linux development host, `sudo bash tests/transparent-netns.sh
+path/to/tg-ws-proxy` verifies interception and rollback with local fake DCs in
+isolated namespaces. It requires iproute2, nftables, Python 3 and OpenSSL.
 
 ## Installed files
 
@@ -63,7 +101,8 @@ config and passes its settings to the process, so the secret can remain in a
 root-only `0600` file. If the account is missing or has root IDs, the service
 refuses to start rather than letting procd fall back to root.
 
-For the default ports the proxy has no effective Linux capabilities. If the
+For the default ports the regular MTProto and SOCKS5 listeners run without
+effective Linux capabilities. If the
 MTProto port or an enabled SOCKS5 port is below 1024, procd uses `procd-ujail`
 to grant only `CAP_NET_BIND_SERVICE` and set `no_new_privs`. The helper remains
 a root-owned supervisor while the proxy itself runs as the dedicated user.
