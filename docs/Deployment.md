@@ -186,6 +186,8 @@ to configure Docker and systemd units:
 ```bash
 TG_HOST=0.0.0.0
 TG_PORT=1443
+TG_TRANSPARENT=false
+TG_TRANSPARENT_INTERFACE=br-lan
 TG_SECRET=0123456789abcdef0123456789abcdef
 TG_LINK_IP=192.168.1.1
 TG_LISTEN_FAKETLS_DOMAIN=www.yandex.ru
