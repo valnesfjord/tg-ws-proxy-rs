@@ -11,7 +11,8 @@
 
 const SERVICE = 'tg-ws-proxy-rs';
 const BINARY = '/usr/bin/tg-ws-proxy-rs';
-const TRANSPARENT_STATUS = '/var/run/tg-ws-proxy-rs/transparent.json';
+const INIT = '/etc/init.d/tg-ws-proxy-rs';
+const TRANSPARENT_STATUS = '/tmp/run/tg-ws-proxy-rs/transparent.json';
 // The upstream tg-ws-proxy package runs under this service name and listens on
 // 1443 by default, the same port as this one.
 const UPSTREAM_SERVICE = 'tg-ws-proxy';
@@ -55,9 +56,13 @@ function portInUse(port) {
 function serviceStatus() {
 	return L.resolveDefault(callServiceList(SERVICE), {}).then((services) => {
 		const instance = runningInstance(services, SERVICE);
-		if (instance && transparentEnabled())
+		if (instance && transparentEnabled()) {
 			return L.resolveDefault(fs.read(TRANSPARENT_STATUS).then(JSON.parse), null)
-				.then((routes) => ({ running: true, pid: instance.pid, transparent: true, routes }));
+				.then(async (routes) => {
+					const probe = routes ? await L.resolveDefault(fs.exec(INIT, ['transparent_ready']), null) : null;
+					return { running: true, transparent: true, routes, ready: probe?.code === 0 };
+				});
+		}
 		if (instance)
 			return { running: true, pid: instance.pid };
 		return portInUse(configuredPort()).then((portBusy) => {
@@ -77,8 +82,10 @@ function statusNode(status) {
 	const state = status.running ? _('RUNNING') : _('STOPPED');
 	const color = status.running ? 'green' : 'red';
 	let detail;
-	if (status.running && status.transparent)
-		detail = status.routes ? _('Intercepting Telegram TCP on port %s').format(port) : _('Starting transparent listener');
+	if (status.running && status.transparent && status.ready)
+		detail = _('Intercepting Telegram TCP on port %s').format(port);
+	else if (status.running && status.transparent)
+		detail = status.routes ? _('Transparent interception is unavailable. Restart the service.') : _('Starting transparent listener');
 	else if (status.running && status.pid)
 		detail = _('PID %s, listening on TCP %s').format(status.pid, port);
 	else if (status.upstream)
@@ -393,7 +400,7 @@ return view.extend({
 	handleServiceAction(action, event) {
 		const button = event.currentTarget;
 		button.disabled = true;
-		return fs.exec('/etc/init.d/tg-ws-proxy-rs', [action]).then((result) => {
+		return fs.exec(INIT, [action]).then((result) => {
 			if (result.code !== 0)
 				throw new Error(_('Command failed'));
 			return new Promise((resolve) => window.setTimeout(resolve, 500));

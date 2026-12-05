@@ -152,15 +152,23 @@ prepare_transparent() {
 }
 
 transparent_pid() {
-	local pid
+	local pid start_ticks
 	pid="$(jsonfilter -i "$TRANSPARENT_STATE/transparent.json" -e '@.pid' 2>/dev/null)" || return 1
+	start_ticks="$(jsonfilter -i "$TRANSPARENT_STATE/transparent-owner.json" -e '@.start_ticks' 2>/dev/null)" || return 1
 	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	case "$start_ticks" in ''|*[!0-9]*) return 1 ;; esac
 	[ "$pid" -gt 1 ] && [ "$(readlink "/proc/$pid/exe")" = "$PROG" ] || return 1
+	[ "$(awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$pid/stat" 2>/dev/null)" = "$start_ticks" ] || return 1
 	printf '%s\n' "$pid"
 }
 
 transparent_ready() {
-	transparent_pid >/dev/null
+	local owner table
+	transparent_pid >/dev/null || return 1
+	owner="$(jsonfilter -i "$TRANSPARENT_STATE/transparent-owner.json" -e '@.owner' 2>/dev/null)" || return 1
+	table="$(nft -j list table inet tg_ws_proxy_rs 2>/dev/null)" || return 1
+	[ -n "$owner" ] &&
+		[ "$(printf '%s\n' "$table" | jsonfilter -e '@.nftables[*].table.comment')" = "$NAME $owner" ]
 }
 
 pick() {

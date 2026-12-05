@@ -79,6 +79,8 @@ struct CfEntry {
     ws: TgWsStream,
     created: Instant,
     domain: String,
+    /// The transparent route's full preference order when the spare was made.
+    proxy_order: Option<Arc<[String]>>,
     /// Kept alongside the connection so taking it from the pool is enough to
     /// describe its replacement.
     dst: String,
@@ -270,11 +272,24 @@ impl WsPool {
         dc: u32,
         is_media: bool,
     ) -> Option<(TgWsStream, String)> {
+        self.cf_get_for_order(tier, dc, is_media, None).await
+    }
+
+    pub(crate) async fn cf_get_for_order(
+        self: &Arc<Self>,
+        tier: CfTier,
+        dc: u32,
+        is_media: bool,
+        proxy_order: Option<&[String]>,
+    ) -> Option<(TgWsStream, String)> {
         let now = Instant::now();
         let mut lock = self.cf_idle.lock().await;
         let bucket = lock.get_mut(&(tier, dc, is_media))?;
 
         while let Some(mut entry) = bucket.pop() {
+            if proxy_order.is_some_and(|order| entry.proxy_order.as_deref() != Some(order)) {
+                continue;
+            }
             if now.saturating_duration_since(entry.created) > self.max_age
                 || entry.ws.next().now_or_never().is_some()
             {
@@ -288,16 +303,19 @@ impl WsPool {
             }
 
             drop(lock);
-            self.cf_prefetch(CfTarget {
-                tier,
-                dc,
-                is_media,
-                dst: entry.dst,
-                domain: entry.domain.clone(),
-                skip_tls_verify: entry.skip_tls_verify,
-                connect_timeout: entry.connect_timeout,
-                disable_tls: entry.disable_tls,
-            });
+            self.cf_prefetch_for_order(
+                CfTarget {
+                    tier,
+                    dc,
+                    is_media,
+                    dst: entry.dst,
+                    domain: entry.domain.clone(),
+                    skip_tls_verify: entry.skip_tls_verify,
+                    connect_timeout: entry.connect_timeout,
+                    disable_tls: entry.disable_tls,
+                },
+                entry.proxy_order,
+            );
 
             return Some((entry.ws, entry.domain));
         }
@@ -311,6 +329,14 @@ impl WsPool {
     /// Worker (or a network that cannot reach Cloudflare at all) is not
     /// dialled again behind the user's back on every client connection.
     pub fn cf_prefetch(self: &Arc<Self>, target: CfTarget) {
+        self.cf_prefetch_for_order(target, None);
+    }
+
+    pub(crate) fn cf_prefetch_for_order(
+        self: &Arc<Self>,
+        target: CfTarget,
+        proxy_order: Option<Arc<[String]>>,
+    ) {
         if self.pool_size == 0 {
             return;
         }
@@ -325,7 +351,7 @@ impl WsPool {
         self.cf_refill_task_spawns.fetch_add(1, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            pool.cf_refill_reserved(target).await;
+            pool.cf_refill_reserved(target, proxy_order).await;
         });
     }
 
@@ -449,7 +475,7 @@ impl WsPool {
         }
     }
 
-    async fn cf_refill_reserved(&self, target: CfTarget) {
+    async fn cf_refill_reserved(&self, target: CfTarget, proxy_order: Option<Arc<[String]>>) {
         let key = target.key();
         let _guard = RefillGuard {
             set: &self.cf_refilling,
@@ -482,6 +508,7 @@ impl WsPool {
                 ws,
                 created: Instant::now(),
                 domain: target.domain,
+                proxy_order,
                 dst: target.dst,
                 skip_tls_verify: target.skip_tls_verify,
                 connect_timeout: target.connect_timeout,

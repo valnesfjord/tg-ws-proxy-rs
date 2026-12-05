@@ -43,15 +43,15 @@ impl Inbound for Transparent {
     ) -> Result<Session, Reject> {
         let destination = stream.local_addr().map_err(|_| Reject::Close)?;
         let ip = destination.ip();
-        if !is_telegram(ip) {
+        let dc_idx = destination_dc(ip, config);
+        if dc_idx.is_none() && !is_telegram(ip) {
             debug!(%peer, %destination, "transparent listener requires a Telegram original destination");
             return Err(Reject::Close);
         }
 
         let mut header = TransportHeader::new();
         let transport = read_transport(&mut stream, &mut header, true).await.ok();
-        let dc_idx = destination_dc(ip, config)
-            .or_else(|| transport.as_ref().and_then(|transport| transport.named_dc));
+        let dc_idx = dc_idx.or_else(|| transport.as_ref().and_then(|transport| transport.named_dc));
         if dc_idx.is_none() && transport.is_some() {
             debug!(%peer, %destination, "unknown transparent DC, add its --socks-dc mapping");
         }

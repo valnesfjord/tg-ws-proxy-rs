@@ -399,29 +399,39 @@ async fn select_bridge(
             && health.observe(destination, transport.dc_idx)
         {
             tried_tcp = true;
-            let result =
-                relay::connect(destination, &runtime, timeout.min(Duration::from_secs(2))).await;
-            if let Ok(mut remote) = result
-                && let Ok((sent, first)) =
-                    relay::first_reply(&mut remote, &mut session.reader, &mut intercepted.header)
-                        .await
-            {
-                debug!(%label, %destination, "using confirmed transparent TCP");
-                session
-                    .reader
-                    .replay(std::mem::take(&mut intercepted.header), sent);
-                return Some(Box::pin(relay::relay(
-                    label,
-                    destination,
-                    session.reader,
-                    session.writer,
-                    remote,
-                    sent,
-                    first,
-                )));
-            }
+            let error =
+                match relay::connect(destination, &runtime, timeout.min(Duration::from_secs(2)))
+                    .await
+                {
+                    Ok(mut remote) => match relay::first_reply(
+                        &mut remote,
+                        &mut session.reader,
+                        &mut intercepted.header,
+                    )
+                    .await
+                    {
+                        Ok((sent, first)) => {
+                            debug!(%label, %destination, "using confirmed transparent TCP");
+                            session
+                                .reader
+                                .replay(std::mem::take(&mut intercepted.header), sent);
+                            return Some(Box::pin(relay::relay(
+                                label,
+                                destination,
+                                session.reader,
+                                session.writer,
+                                remote,
+                                sent,
+                                first,
+                            )));
+                        }
+                        Err(relay::FirstReplyError::ClientClosed) => return None,
+                        Err(relay::FirstReplyError::Upstream(error)) => error,
+                    },
+                    Err(error) => std::io::Error::other(error),
+                };
             health.tcp_failed(destination);
-            info!(%label, %destination, "transparent TCP failed before reply; trying the upstream ladder");
+            info!(%label, %destination, %error, "transparent TCP failed before reply; trying the upstream ladder");
         }
     }
 
@@ -1166,10 +1176,9 @@ impl Route<'_> {
             .transparent
             .as_ref()
             .and_then(|health| health.domains(self.dc_idx, self.config));
-        #[cfg(target_os = "linux")]
-        let domains = ranked.as_deref().unwrap_or(&self.config.cf_domains);
         #[cfg(not(target_os = "linux"))]
-        let domains = &self.config.cf_domains;
+        let ranked: Option<Arc<[String]>> = None;
+        let domains = ranked.as_deref().unwrap_or(&self.config.cf_domains);
         if self.is_media
             && !self.config.no_h2
             && !self.config.cf_disable_tls
@@ -1208,10 +1217,12 @@ impl Route<'_> {
                 return Some(upstream);
             }
         }
-        self.cf_proxy(reason, domains).await.map(|ws| Upstream::Ws {
-            ws,
-            framing: WsFraming::Packets,
-        })
+        self.cf_proxy(reason, domains, ranked.as_ref())
+            .await
+            .map(|ws| Upstream::Ws {
+                ws,
+                framing: WsFraming::Packets,
+            })
     }
 
     /// Try the configured Cloudflare proxy domains in `--cf-balance` order.
@@ -1223,7 +1234,12 @@ impl Route<'_> {
     /// `--cf-balance`/`--default-domains`) blocked *all* of them for the whole
     /// cooldown window, forcing every connection in that window down into the
     /// fronting/TCP fallback instead.
-    async fn cf_proxy(&self, reason: &str, domains: &[String]) -> Option<TgWsStream> {
+    async fn cf_proxy(
+        &self,
+        reason: &str,
+        domains: &[String],
+        ranked: Option<&Arc<[String]>>,
+    ) -> Option<TgWsStream> {
         if domains.is_empty() {
             return None;
         }
@@ -1232,7 +1248,12 @@ impl Route<'_> {
 
         if let Some((ws, domain)) = self
             .pool
-            .cf_get(CfTier::Proxy, self.dc, self.is_media)
+            .cf_get_for_order(
+                CfTier::Proxy,
+                self.dc,
+                self.is_media,
+                self.config.transparent.then_some(domains),
+            )
             .await
         {
             info!(
@@ -1271,13 +1292,14 @@ impl Route<'_> {
                 self.label, self.dc, self.media, reason
             );
             if let Some(domain) = domain {
-                self.pool.cf_prefetch(self.cf_target(
-                    CfTier::Proxy,
-                    "",
-                    &domain,
-                    domains,
-                    &CF_BALANCE_COUNTER,
-                ));
+                let order = self
+                    .config
+                    .transparent
+                    .then(|| ranked.cloned().unwrap_or_else(|| Arc::from(domains)));
+                self.pool.cf_prefetch_for_order(
+                    self.cf_target(CfTier::Proxy, "", &domain, domains, &CF_BALANCE_COUNTER),
+                    order,
+                );
             }
         } else {
             warn!(
@@ -1667,16 +1689,16 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
 // ─── Upstream MTProto proxy connection ───────────────────────────────────────
 
 /// A connected upstream MTProto proxy, ready to be bridged.
-struct UpstreamConnection {
-    reader: TcpReader,
-    writer: TcpWriter,
+pub(crate) struct UpstreamConnection {
+    pub(crate) reader: TcpReader,
+    pub(crate) writer: TcpWriter,
     /// Encrypts data we send to the upstream proxy.
-    enc: AesCtr256,
+    pub(crate) enc: AesCtr256,
     /// Decrypts data we receive from the upstream proxy.
-    dec: AesCtr256,
+    pub(crate) dec: AesCtr256,
     /// Whether the session is wrapped in TLS Application Data records
     /// (`0xee` FakeTLS secrets) rather than sent as raw obfuscated TCP.
-    faketls: bool,
+    pub(crate) faketls: bool,
 }
 
 /// Connect to an upstream MTProto proxy and perform the client handshake.
@@ -1685,7 +1707,7 @@ struct UpstreamConnection {
 /// - `0xee` secrets (≥17 bytes): FakeTLS — sends a TLS ClientHello with HMAC
 ///   authentication, drains the server's fake handshake, then sends the 64-byte
 ///   MTProto init inside a TLS Application Data record.
-async fn connect_mtproto_upstream(
+pub(crate) async fn connect_mtproto_upstream(
     proxy: &MtProtoProxy,
     dc_idx: i16,
     proto: ProtoTag,

@@ -298,7 +298,7 @@ tg-ws-proxy [OPTIONS]
 | `--no-outbound-proxy` | off | Ignore standard outbound proxy environment variables |
 | `--no-proxy <LIST>` | — | Comma-separated host bypass list for `--outbound-proxy` |
 | `--outbound-mark <MARK>` | — | Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex |
-| `--check` | off | Test every configured CF domain and MTProto proxy, print OK/FAIL with latency, then exit `0` if all pass and `1` otherwise. With `--transparent`, report route measurements without enabling interception. |
+| `--check` | off | Test configured Cloudflare proxy and Worker domains and MTProto proxies, print latency, and exit `0` if all pass. With `--transparent`, check routes without installing firewall rules and exit `0` if an allowed route answers an MTProto request. |
 | `--check-listener` | off | Implies `--check`: binds and serves, probes its own listener end-to-end (obfuscation handshake, a real `req_pq_multi`, the DC's `resPQ` back), then exits with the check's code |
 | `--print-links` | off | Print every enabled listener's connection links (`inbound<TAB>label<TAB>url` per line) and exit without binding; LuCI uses it for its copy buttons |
 | `--log-file <PATH>` | — | Write logs to a file instead of stderr (no ANSI color codes) |

@@ -14,6 +14,17 @@ use crate::runtime::Runtime;
 const REPLAY_LIMIT: usize = 4096;
 const FIRST_REPLY: Duration = Duration::from_secs(2);
 
+pub(crate) enum FirstReplyError {
+    ClientClosed,
+    Upstream(io::Error),
+}
+
+impl From<io::Error> for FirstReplyError {
+    fn from(error: io::Error) -> Self {
+        Self::Upstream(error)
+    }
+}
+
 pub(crate) async fn connect(
     destination: SocketAddr,
     runtime: &Runtime,
@@ -33,7 +44,7 @@ pub(crate) async fn first_reply(
     remote: &mut TcpStream,
     client: &mut ClientReader,
     saved: &mut Vec<u8>,
-) -> io::Result<(usize, Option<u8>)> {
+) -> Result<(usize, Option<u8>), FirstReplyError> {
     let (mut reader, mut writer) = remote.split();
     let mut reply = [0];
     let mut sent = 0;
@@ -45,30 +56,37 @@ pub(crate) async fn first_reply(
         while sent < saved.len() {
             let n = writer.write(&saved[sent..]).await?;
             if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
             sent += n;
         }
-        let n = client.read(&mut buf).await?;
+        let n = client
+            .read(&mut buf)
+            .await
+            .map_err(|_| FirstReplyError::ClientClosed)?;
+        if n == 0 {
+            return Err(FirstReplyError::ClientClosed);
+        }
         saved.extend_from_slice(&buf[..n]);
-        Ok::<_, io::Error>(n != 0)
+        Ok(())
     };
-    let has_payload = tokio::select! {
+    tokio::select! {
+        biased;
+        result = first_payload => result?,
         result = reader.read_exact(&mut reply) => {
             result?;
             return Ok((sent, Some(reply[0])));
         }
-        result = first_payload => result?,
-    };
+    }
     let send = async {
-        let mut client_open = has_payload;
+        let mut client_open = true;
         loop {
             // A reply can arrive while a write is pending. Track writes
             // individually so committing TCP sends only the unsent suffix.
             while sent < saved.len() {
                 let n = writer.write(&saved[sent..]).await?;
                 if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
+                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
                 }
                 sent += n;
             }
@@ -77,10 +95,13 @@ pub(crate) async fn first_reply(
             }
             if !client_open {
                 writer.shutdown().await?;
-                return future::pending::<io::Result<Option<u8>>>().await;
+                return future::pending().await;
             }
             let capacity = buf.len().min(REPLAY_LIMIT - saved.len());
-            let n = client.read(&mut buf[..capacity]).await?;
+            let n = client
+                .read(&mut buf[..capacity])
+                .await
+                .map_err(|_| FirstReplyError::ClientClosed)?;
             saved.extend_from_slice(&buf[..n]);
             client_open = n != 0;
         }
@@ -88,11 +109,15 @@ pub(crate) async fn first_reply(
     let reply = tokio::time::timeout(FIRST_REPLY, async {
         tokio::select! {
             biased;
-            result = reader.read_exact(&mut reply) => result.map(|_| Some(reply[0])),
+            result = reader.read_exact(&mut reply) => {
+                result?;
+                Ok::<_, FirstReplyError>(Some(reply[0]))
+            }
             result = send => result,
         }
     })
-    .await??;
+    .await
+    .map_err(io::Error::from)??;
     Ok((sent, reply))
 }
 

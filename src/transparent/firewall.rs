@@ -2,6 +2,7 @@
 //! an unclean exit the rules can still be present, but new packets then
 //! continue through the router until the next start removes our old objects.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -17,7 +18,7 @@ use tokio::process::Command;
 use tracing::warn;
 
 use crate::config::Config;
-use crate::inbound::socks::TELEGRAM_RANGES;
+use crate::inbound::socks::{TELEGRAM_RANGES, is_telegram};
 
 const STATE_DIR: &str = "/var/run/tg-ws-proxy-rs";
 const NFT_TABLE: &str = "tg_ws_proxy_rs";
@@ -59,6 +60,9 @@ pub(crate) struct Firewall {
     _lock: File,
     owner: String,
     v6: bool,
+    namespace: u64,
+    start_ticks: u64,
+    claimed: bool,
     journal_path: PathBuf,
     status_path: PathBuf,
 }
@@ -110,7 +114,8 @@ impl Firewall {
                         "transparent journal belongs to another network namespace",
                     ));
                 }
-                remove_objects(owner, v6).await?;
+                let claimed = saved["claimed"].as_bool().unwrap_or(false);
+                remove_objects(owner, v6, claimed).await?;
                 fs::remove_file(&journal_path)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -119,21 +124,29 @@ impl Firewall {
         remove_file(&status_path)?;
 
         let owner = format!("{:016x}", rand::random::<u64>());
-        let rules = ruleset(config, &owner, v6);
+        let claim = table_claim(&owner);
+        let rules = ruleset(config, v6);
         check_available(v6).await?;
-        command("nft", &["--check", "-f", "-"], Some(rules.as_bytes())).await?;
-        write_status(
-            &journal_path,
-            &json!({"owner": owner, "ipv6": v6, "namespace": namespace}),
-        )?;
-        let firewall = Self {
+        let batch = format!("{claim}\n{rules}");
+        command("nft", &["--check", "-f", "-"], Some(batch.as_bytes())).await?;
+        let stat = fs::read_to_string("/proc/self/stat")?;
+        let start_ticks = stat
+            .rsplit_once(") ")
+            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+            .and_then(|ticks| ticks.parse().ok())
+            .ok_or_else(|| io::Error::other("missing process start time in /proc/self/stat"))?;
+        let mut firewall = Self {
             _lock: lock,
             owner,
             v6,
+            namespace,
+            start_ticks,
+            claimed: false,
             journal_path,
             status_path,
         };
-        if let Err(error) = firewall.apply(&rules).await {
+        firewall.write_journal()?;
+        if let Err(error) = firewall.apply(&claim, &rules).await {
             if let Err(cleanup) = firewall.remove().await {
                 warn!(%cleanup, "could not roll back transparent rules; keeping the ownership journal");
             }
@@ -142,7 +155,22 @@ impl Firewall {
         Ok(firewall)
     }
 
-    async fn apply(&self, rules: &str) -> io::Result<()> {
+    fn write_journal(&self) -> io::Result<()> {
+        write_status(
+            &self.journal_path,
+            &json!({
+                "owner": self.owner, "ipv6": self.v6, "namespace": self.namespace,
+                "start_ticks": self.start_ticks, "claimed": self.claimed,
+            }),
+        )
+    }
+
+    async fn apply(&mut self, claim: &str, rules: &str) -> io::Result<()> {
+        // State directories can differ between mounts that share a network
+        // namespace. Only the owner of the nft table may add policy routes.
+        command("nft", &[claim], None).await?;
+        self.claimed = true;
+        self.write_journal()?;
         for family in families(self.v6) {
             change_route(family, "add").await?;
             change_rule(family, "add").await?;
@@ -160,7 +188,7 @@ impl Firewall {
 
     pub(crate) async fn remove(&self) -> io::Result<()> {
         let status = remove_file(&self.status_path);
-        remove_objects(&self.owner, self.v6).await?;
+        remove_objects(&self.owner, self.v6, self.claimed).await?;
         remove_file(&self.journal_path)?;
         status
     }
@@ -170,7 +198,11 @@ fn families(ipv6: bool) -> impl Iterator<Item = &'static str> {
     ["-4", "-6"].into_iter().take(if ipv6 { 2 } else { 1 })
 }
 
-fn ruleset(config: &Config, owner: &str, ipv6: bool) -> String {
+fn table_claim(owner: &str) -> String {
+    format!("create table inet {NFT_TABLE} {{ comment \"tg-ws-proxy-rs {owner}\"; }}")
+}
+
+fn ruleset(config: &Config, ipv6: bool) -> String {
     let mut interfaces = config.transparent_interface.clone();
     interfaces.sort_unstable();
     interfaces.dedup();
@@ -179,10 +211,12 @@ fn ruleset(config: &Config, owner: &str, ipv6: bool) -> String {
         .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut table = format!(
-        "create table inet {NFT_TABLE} {{ comment \"tg-ws-proxy-rs {owner}\"; }}\n\
-         add set inet {NFT_TABLE} lan {{ type ifname; elements = {{ {interfaces} }}; }}\n"
-    );
+    let mut table =
+        format!("add set inet {NFT_TABLE} lan {{ type ifname; elements = {{ {interfaces} }}; }}\n");
+    let exact = super::mapped_destinations(config)
+        .map(|(_, ip)| ip)
+        .filter(|&ip| !is_telegram(ip))
+        .collect::<BTreeSet<_>>();
     for (version, family) in [(4, "ip"), (6, "ip6")]
         .into_iter()
         .take(if ipv6 { 2 } else { 1 })
@@ -191,6 +225,12 @@ fn ruleset(config: &Config, owner: &str, ipv6: bool) -> String {
             .iter()
             .filter(|(addr, _)| addr.is_ipv4() == (version == 4))
             .map(|(addr, prefix)| format!("{addr}/{prefix}"))
+            .chain(
+                exact
+                    .iter()
+                    .filter(|addr| addr.is_ipv4() == (version == 4))
+                    .map(ToString::to_string),
+            )
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(table, "add set inet {NFT_TABLE} {family}_telegram {{ type ipv{version}_addr; flags interval; elements = {{ {networks} }}; }}").unwrap();
@@ -244,8 +284,30 @@ async fn check_available(ipv6: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn remove_objects(owner: &str, ipv6: bool) -> io::Result<()> {
-    let mut result = remove_nft_table(owner).await;
+async fn remove_objects(owner: &str, ipv6: bool, claimed: bool) -> io::Result<()> {
+    if !nft_has_table().await? {
+        if !claimed {
+            return Ok(());
+        }
+        // A full nft flush leaves policy routes. Reclaim the table before
+        // removing them so a concurrent start cannot install its own rules.
+        command("nft", &[&table_claim(owner)], None).await?;
+    }
+    let table = nft_json(&["list", "table", "inet", NFT_TABLE]).await?;
+    let comment = format!("tg-ws-proxy-rs {owner}");
+    if !table
+        .iter()
+        .any(|object| object["table"]["comment"] == comment)
+    {
+        if !claimed {
+            return Ok(());
+        }
+        return Err(io::Error::other(format!(
+            "nft table inet {NFT_TABLE} has a different owner"
+        )));
+    }
+    command("nft", &["flush", "table", "inet", NFT_TABLE], None).await?;
+    let mut result = Ok(());
     for family in families(ipv6) {
         let rule = match ip_rules(family).await {
             Ok(rules) if rules.iter().any(owned_rule) => change_rule(family, "del").await,
@@ -259,23 +321,7 @@ async fn remove_objects(owner: &str, ipv6: bool) -> io::Result<()> {
         };
         result = result.and(rule).and(route);
     }
-    result
-}
-
-async fn remove_nft_table(owner: &str) -> io::Result<()> {
-    if !nft_has_table().await? {
-        return Ok(());
-    }
-    let table = nft_json(&["list", "table", "inet", NFT_TABLE]).await?;
-    let comment = format!("tg-ws-proxy-rs {owner}");
-    if !table
-        .iter()
-        .any(|object| object["table"]["comment"] == comment)
-    {
-        return Err(io::Error::other(format!(
-            "nft table inet {NFT_TABLE} has a different owner"
-        )));
-    }
+    result?;
     command("nft", &["delete", "table", "inet", NFT_TABLE], None).await?;
     Ok(())
 }

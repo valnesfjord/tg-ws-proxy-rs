@@ -11,10 +11,12 @@ server="tgt-s-$$"
 proxy_pid=
 server_pid=
 worker_pid=
+mtproto_pid=
+racers=()
 
 cleanup() {
     local pid
-    for pid in "$proxy_pid" "$worker_pid" "$server_pid"; do
+    for pid in "$proxy_pid" "$worker_pid" "$server_pid" "$mtproto_pid" "${racers[@]}"; do
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     done
     for ns in "$router" "$client" "$server"; do ip netns del "$ns" 2>/dev/null || true; done
@@ -34,9 +36,11 @@ ip -n "$router" addr add 192.0.2.1/24 dev lan
 ip -n "$router" addr add 198.18.0.1/24 dev wan
 ip -n "$client" addr add 192.0.2.2/24 dev eth
 ip -n "$server" addr add 198.18.0.2/24 dev eth
-ip -n "$server" addr add 149.154.167.51/32 dev lo
-ip -n "$router" route add 149.154.167.51 via 198.18.0.2
-ip -n "$client" route add 149.154.167.51 via 192.0.2.1
+for address in 149.154.167.51 95.161.76.100 203.0.113.42; do
+    ip -n "$server" addr add "$address/32" dev lo
+    ip -n "$router" route add "$address" via 198.18.0.2
+    ip -n "$client" route add "$address" via 192.0.2.1
+done
 ip -n "$server" route add 192.0.2.0/24 via 198.18.0.1
 
 ip -n "$router" addr add fd42:1::1/64 dev lan nodad
@@ -65,7 +69,7 @@ run_proxy() {
         mount --bind "$1" /var/run/tg-ws-proxy-rs
         shift
         exec "$@"
-    ' sh "$work/state" "$binary" --transparent --transparent-interface lan \
+    ' sh "${TEST_STATE:-$work/state}" "$binary" --transparent --transparent-interface lan \
         --no-outbound-proxy --pool-size 0 "$@"
 }
 
@@ -111,22 +115,33 @@ empty_rules() {
     done
 }
 
-start_proxy --cf-worker-domain worker.example --cf-disable-tls --cf-ip 127.0.0.1 --dc-ip 4:198.18.0.2
-python3 - "$work/state/transparent.json" <<'PY'
-import json, sys, time
+wait_for_tcp() {
+    python3 - "$work/state/transparent.json" "${1:-0}" <<'PY'
+import json, os, sys, time
 for _ in range(150):
     with open(sys.argv[1]) as file:
-        if any(row["dc"] == 2 and not row["media"] and row["tcp_ok"] == 2
-               for row in json.load(file)["routes"]):
+        routes = json.load(file)["routes"]
+        if os.fstat(file.fileno()).st_ino != int(sys.argv[2]) and any(
+            row["dc"] == 2 and not row["media"] and row["tcp_ok"] == 4 for row in routes
+        ):
             break
     time.sleep(.1)
 else:
-    raise SystemExit("DC2 IPv4 and IPv6 probes did not confirm TCP")
+    raise SystemExit("DC2 probes did not confirm TCP for all four addresses")
 PY
+}
+
+start_proxy --cf-worker-domain worker.example --cf-disable-tls --cf-ip 127.0.0.1 \
+    --dc-ip 4:198.18.0.2 --socks-dc 2:203.0.113.42
+wait_for_tcp
 exchange 149.154.167.51 orig
 exchange 2001:67c:4e8:f002::a orig
 ip netns exec "$client" python3 - <<'PY'
 import socket
+with socket.create_connection(("149.154.167.51", 443), timeout=5) as conn:
+    conn.sendall(b"\xef")
+    conn.shutdown(socket.SHUT_WR)
+    assert conn.recv(1) == b""
 with socket.create_connection(("149.154.167.51", 443), timeout=5) as conn:
     conn.sendall(b"\xef\x01bulk" + bytes(65536))
     assert conn.makefile("rb").read(5) == b"\x01bulk"
@@ -139,6 +154,10 @@ touch "$work/silent"
 exchange 149.154.167.51 work || { cat "$work/"*.log >&2; exit 1; }
 grep -q 'failed before reply; trying the upstream ladder' "$work/proxy.log"
 rm "$work/silent"
+snapshot="$(stat -c %i "$work/state/transparent.json")"
+kill -USR1 "$proxy_pid"
+wait_for_tcp "$snapshot"
+exchange 149.154.167.51 orig
 
 kill -KILL "$proxy_pid"
 for _ in {1..50}; do [[ ! -e "/proc/$proxy_pid" ]] && break; sleep .1; done
@@ -151,12 +170,44 @@ for _ in {1..50}; do [[ ! -e "/proc/$proxy_pid" ]] && break; sleep .1; done
 proxy_pid=
 empty_rules
 
-start_proxy --pinned-upstream cfworker --cf-worker-domain worker.example --cf-disable-tls --cf-ip 127.0.0.1
+worker_flags=(--cf-worker-domain worker.example --cf-disable-tls --cf-ip 127.0.0.1)
+start_proxy --pinned-upstream cfworker "${worker_flags[@]}" --socks-dc 2:203.0.113.42,2:203.0.113.42
 exchange 149.154.167.51 work || { cat "$work/"*.log >&2; exit 1; }
+exchange 95.161.76.100 work
+exchange 203.0.113.42 work
+ip netns exec "$router" nft flush ruleset
+exchange 149.154.167.51 orig
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"
 proxy_pid=
 empty_rules
+
+(run_proxy --check --pinned-upstream tcp --cf-worker-domain unavailable.invalid \
+    --cf-disable-tls --cf-ip 127.0.0.2) >"$work/check-tcp.log" 2>&1 || { cat "$work/check-tcp.log" >&2; exit 1; }
+(run_proxy --check --pinned-upstream cfworker "${worker_flags[@]}") >"$work/check-worker.log" 2>&1 ||
+    { cat "$work/check-worker.log" >&2; exit 1; }
+if (run_proxy --check --pinned-upstream ws --dc-ip 4:198.18.0.2 "${worker_flags[@]}") \
+    >"$work/check-ws.log" 2>&1; then
+    echo "Expected the WS check to exclude the working Worker" >&2
+    exit 1
+fi
+
+secret=00112233445566778899aabbccddeeff
+hostname=fixture.example
+ip netns exec "$router" "$binary" --host 127.0.0.1 --port 49152 --secret "$secret" \
+    --listen-faketls-domain "$hostname" --pinned-upstream tcp --pool-size 0 --no-outbound-proxy \
+    >"$work/mtproto.log" 2>&1 &
+mtproto_pid=$!
+for _ in {1..50}; do
+    grep -q 'Listening on' "$work/mtproto.log" && break
+    sleep .1
+done
+hostname_hex="$(python3 -c 'import sys; print(sys.argv[1].encode().hex())' "$hostname")"
+(run_proxy --check --pinned-upstream mtproto --mtproto-proxy "127.0.0.1:49152:ee${secret}${hostname_hex}") \
+    >"$work/check-mtproto.log" 2>&1 || { cat "$work/check-mtproto.log" "$work/mtproto.log" >&2; exit 1; }
+kill -TERM "$mtproto_pid"
+wait "$mtproto_pid" || [[ "$?" -eq 143 ]]
+mtproto_pid=
 
 ip -n "$router" rule add priority 10443 lookup main
 if (run_proxy --pinned-upstream tcp) >"$work/collision.log" 2>&1; then
@@ -171,7 +222,17 @@ empty_rules
 mkdir "$work/commands"
 cat >"$work/commands/nft" <<'SH'
 #!/bin/sh
-if [ "$1" = -f ]; then
+if [ -n "${TEST_RACE_GATES:-}" ]; then
+    if [ "$1" = --check ]; then
+        "$TEST_NFT" "$@" || exit
+        touch "$TEST_RACE_GATES/$TEST_SLOT"
+        for _ in $(seq 1 80); do
+            [ -e "$TEST_RACE_GATES/1" ] && [ -e "$TEST_RACE_GATES/2" ] && exit 0
+            sleep .05
+        done
+        exit 1
+    fi
+elif [ "$1" = -f ]; then
     echo "fixture failure after policy routing" >&2
     exit 1
 fi
@@ -179,11 +240,51 @@ exec "$TEST_NFT" "$@"
 SH
 chmod +x "$work/commands/nft"
 test_nft="$(command -v nft)"
-if (export TEST_NFT="$test_nft" PATH="$work/commands:$PATH"
+if (TEST_NFT="$test_nft" PATH="$work/commands:$PATH" \
     run_proxy --pinned-upstream tcp) >"$work/rollback.log" 2>&1; then
     echo "Expected the injected rule apply error" >&2
     exit 1
 fi
 grep -q 'fixture failure after policy routing' "$work/rollback.log"
 empty_rules
-printf 'PASS: transparent IPv4/IPv6, UDP bypass, TCP response timeout, Worker replay, pins, crash recovery, collision and rollback\n'
+
+# Both instances finish their preflight before either applies, while their
+# state directories and listening ports are independent.
+mkdir "$work/gates"
+for slot in 1 2; do
+    mkdir -m 700 "$work/race-$slot"
+    (TEST_NFT="$test_nft" PATH="$work/commands:$PATH" \
+        TEST_STATE="$work/race-$slot" TEST_RACE_GATES="$work/gates" TEST_SLOT="$slot" \
+        run_proxy --port "$((1500 + slot))" --pinned-upstream cfworker "${worker_flags[@]}") \
+        >"$work/race-$slot.log" 2>&1 &
+    racers+=("$!")
+done
+winner=
+for _ in {1..100}; do
+    for slot in 1 2; do
+        if [[ -s "$work/race-$slot/transparent.json" ]]; then
+            winner=$((slot - 1))
+            break
+        fi
+    done
+    [[ -n "$winner" ]] && ! kill -0 "${racers[1 - winner]}" 2>/dev/null && break
+    sleep .1
+done
+if [[ -z "$winner" ]] || kill -0 "${racers[1 - winner]}" 2>/dev/null; then
+    cat "$work"/race-*.log >&2
+    exit 1
+fi
+loser=$((1 - winner))
+if wait "${racers[loser]}"; then
+    echo "Expected only one transparent instance to install policy routing" >&2
+    exit 1
+fi
+unset "racers[$loser]"
+grep -q 'File exists' "$work/race-$((loser + 1)).log"
+exchange 149.154.167.51 work
+kill -TERM "${racers[winner]}"
+wait "${racers[winner]}"
+racers=()
+empty_rules
+
+printf 'PASS: transparent IPv4/IPv6, mapped endpoints, UDP bypass, TCP health and replay, pins and FakeTLS checks, crash and flush recovery, concurrent startup, collision and rollback\n'

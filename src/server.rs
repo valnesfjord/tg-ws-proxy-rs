@@ -542,7 +542,10 @@ pub async fn run_with_listen(
             own_domains,
             Arc::clone(&runtime),
         )))),
-        _ => None,
+        _ => {
+            drop(config_tx);
+            None
+        }
     };
     {
         let pool_clone = pool.clone();

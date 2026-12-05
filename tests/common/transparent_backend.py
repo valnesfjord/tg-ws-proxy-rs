@@ -36,6 +36,15 @@ class Fixture(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def res_pq(request):
+    assert request[24:28] == struct.pack("<I", 0xBE7E8EF1)
+    body = (
+        struct.pack("<I", 0x05162463) + request[28:44] + bytes(16)
+        + b"\x01\x05\x00\x00" + struct.pack("<IIQ", 0x1CB5C415, 1, 1)
+    )
+    return struct.pack("<IQQI", 20 + len(body), 0, 1, len(body)) + body
+
+
 class Telegram(socketserver.StreamRequestHandler):
     def handle(self):
         try:
@@ -56,12 +65,7 @@ class Telegram(socketserver.StreamRequestHandler):
             request = crypt(init, read_exact(self.rfile, 44))
             if request[24:28] != struct.pack("<I", 0xBE7E8EF1):
                 return
-            body = (
-                struct.pack("<I", 0x05162463) + request[28:44] + bytes(16)
-                + b"\x01\x05\x00\x00" + struct.pack("<IIQ", 0x1CB5C415, 1, 1)
-            )
-            frame = struct.pack("<IQQI", 20 + len(body), 0, 1, len(body)) + body
-            self.wfile.write(crypt(init, frame, reply=True))
+            self.wfile.write(crypt(init, res_pq(request), reply=True))
         except (EOFError, ConnectionError):
             pass
 
@@ -81,7 +85,8 @@ def ws_read(reader):
 class Worker(socketserver.StreamRequestHandler):
     def handle(self):
         request = self.rfile.readline()
-        assert b"/apiws?dst=149.154.167.51&dc=2&media=0" in request
+        if b"/apiws?dst=149.154.167.51&dc=2&media=0" not in request:
+            return
         headers = {}
         while (line := self.rfile.readline()).strip():
             name, value = line.split(b":", 1)
@@ -92,9 +97,18 @@ class Worker(socketserver.StreamRequestHandler):
                          b"Upgrade: websocket\r\n"
                          b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         init = ws_read(self.rfile)
-        assert crypt(init, ws_read(self.rfile)) == b"\x01test"
-        reply = crypt(init, b"\x01work", reply=True)
-        self.wfile.write(bytes([0x82, len(reply)]) + reply)
+        try:
+            packet = crypt(init, ws_read(self.rfile))
+        except EOFError:
+            return
+        if len(packet) == 44:
+            reply = crypt(init, res_pq(packet), reply=True)
+            for chunk in (reply[:2], reply[2:]):
+                self.wfile.write(bytes([0x82, len(chunk)]) + chunk)
+        else:
+            assert packet == b"\x01test"
+            reply = crypt(init, b"\x01work", reply=True)
+            self.wfile.write(bytes([0x82, len(reply)]) + reply)
 
 
 class Datagram(socketserver.BaseRequestHandler):
@@ -106,8 +120,9 @@ class Datagram(socketserver.BaseRequestHandler):
 if sys.argv[1] == "worker":
     Fixture(("127.0.0.1", 80), Worker).serve_forever()
 else:
-    ipv4 = Fixture(("149.154.167.51", 443), Telegram)
-    threading.Thread(target=ipv4.serve_forever, daemon=True).start()
+    for ip in ("149.154.167.51", "95.161.76.100", "203.0.113.42"):
+        ipv4 = Fixture((ip, 443), Telegram)
+        threading.Thread(target=ipv4.serve_forever, daemon=True).start()
     udp = socketserver.ThreadingUDPServer(("149.154.167.51", 443), Datagram)
     threading.Thread(target=udp.serve_forever, daemon=True).start()
     ipv6 = type("IPv6Fixture", (Fixture,), {"address_family": socket.AF_INET6})

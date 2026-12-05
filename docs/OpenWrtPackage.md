@@ -39,6 +39,8 @@ service environments. List only devices whose clients should use the bridge.
 The process needs `CAP_NET_ADMIN` and JSON-capable `nft` and iproute2 commands.
 The selected LAN firewall zones must accept the intercepted traffic as input.
 UDP calls and traffic originating on the router follow the normal network path.
+Interception covers Telegram's published ranges, individual addresses from the
+built-in DC map, and addresses explicitly mapped with `--socks-dc`.
 
 The binary manages its own `inet tg_ws_proxy_rs` table, interception mark bit
 `0x20000000`, routing table and rule priority `10443`. An earlier policy that
@@ -47,10 +49,12 @@ uses `/var/run/tg-ws-proxy-rs` for the process lock, firewall ownership and
 route status. The OpenWrt service prepares that directory for its dedicated
 user. A failed apply is rolled back. After an abrupt exit, the next start
 removes the previous instance's objects. New connections bypass the table
-while the transparent socket is absent.
+while the transparent socket is absent. After a full firewall flush, restart
+the proxy service to restore interception.
 
 Run `tg-ws-proxy --transparent --check` to measure without binding or changing
-the firewall, or `/etc/init.d/tg-ws-proxy-rs pick` to refresh a running OpenWrt
+the firewall. It succeeds when at least one allowed route answers an MTProto
+request. Run `/etc/init.d/tg-ws-proxy-rs pick` to refresh a running OpenWrt
 instance. See [route selection](Fallbacks.md#transparent-mode) for the TCP
 shortcut and how manual pins interact with it.
 

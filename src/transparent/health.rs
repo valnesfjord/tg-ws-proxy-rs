@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cipher::StreamCipher;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::Signal;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -18,17 +17,20 @@ use tracing::{info, warn};
 use super::{firewall, relay};
 use crate::check::{build_req_pq_multi, matches_res_pq};
 use crate::config::{Config, UpstreamTier};
-use crate::crypto::{ProtoTag, build_raw_ciphers, generate_relay_init};
-use crate::inbound::socks::{DC_IPS, destination_dc, is_telegram};
+use crate::crypto::{AesCtr256, ProtoTag, build_raw_ciphers, generate_relay_init};
+use crate::inbound::{ClientReader, ClientWriter, PendingData};
+use crate::proxy::connect_mtproto_upstream;
 use crate::runtime::Runtime;
 use crate::ws_client::{
     CfDialOpts, TgWsStream, WsConnectResult, cf_record, connect_cf_proxy_record,
-    connect_ws_for_dc_with_outbound, ws_recv, ws_send,
+    connect_cf_worker_ws_for_dc_with_outbound_opts, connect_ws_for_dc_with_outbound, ws_recv,
+    ws_send,
 };
 
 const OBSERVED_LIMIT: usize = 64;
 const PROBE_CONCURRENCY: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_REPLY: usize = 1028;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const FAILED_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DCS: [i16; 12] = [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 203, -203];
@@ -105,6 +107,8 @@ impl Health {
 enum Probe {
     Tcp(SocketAddr),
     Cf(usize),
+    Worker(usize),
+    Mtproto(usize),
     Ws,
 }
 
@@ -113,6 +117,8 @@ struct DcResult {
     tcp_tested: usize,
     tcp_ok: usize,
     cf: Vec<(usize, Duration)>,
+    worker_ok: usize,
+    mtproto_ok: usize,
     ws: bool,
 }
 
@@ -124,9 +130,13 @@ struct Survey {
 
 impl Survey {
     fn has_reply(&self) -> bool {
-        self.results
-            .values()
-            .any(|result| result.tcp_ok > 0 || !result.cf.is_empty() || result.ws)
+        self.results.values().any(|result| {
+            result.tcp_ok > 0
+                || !result.cf.is_empty()
+                || result.worker_ok > 0
+                || result.mtproto_ok > 0
+                || result.ws
+        })
     }
 
     fn status(&self, config: &Config) -> Value {
@@ -206,18 +216,10 @@ async fn measure(
     observed: Vec<(SocketAddr, i16)>,
     check: bool,
 ) -> Survey {
-    let mut targets: BTreeMap<_, _> = observed.into_iter().collect();
-    for ip in DC_IPS
-        .iter()
-        .map(|&(_, ip)| ip)
-        .chain(config.socks_dc.iter().map(|entry| entry.ip))
-    {
-        if is_telegram(ip)
-            && let Some(dc) = destination_dc(ip, config)
-        {
-            targets.insert(SocketAddr::new(ip, 443), dc);
-        }
-    }
+    let targets: BTreeMap<_, _> = super::mapped_destinations(config)
+        .map(|(dc, ip)| (SocketAddr::new(ip, 443), dc))
+        .chain(observed)
+        .collect();
     let tcp = targets
         .into_iter()
         .filter(|&(_, dc)| tier_enabled(config, dc, UpstreamTier::Tcp))
@@ -230,7 +232,23 @@ async fn measure(
     let ws = DCS.into_iter().filter_map(|dc| {
         (check && tier_enabled(config, dc, UpstreamTier::Ws)).then_some((dc, Probe::Ws))
     });
-    let jobs = stream::iter(tcp.chain(ws).chain(cf))
+    let remaining = DCS.into_iter().filter(|_| check).flat_map(|dc| {
+        let workers = if tier_enabled(config, dc, UpstreamTier::Cfworker) {
+            config.cf_worker_domains().len()
+        } else {
+            0
+        };
+        let proxies = if tier_enabled(config, dc, UpstreamTier::Mtproto) {
+            config.mtproto_proxies.len()
+        } else {
+            0
+        };
+        (0..workers)
+            .map(Probe::Worker)
+            .chain((0..proxies).map(Probe::Mtproto))
+            .map(move |probe| (dc, probe))
+    });
+    let jobs = stream::iter(tcp.chain(ws).chain(remaining).chain(cf))
         .map(|(dc, probe)| async move { (dc, probe, run_probe(dc, probe, config, runtime).await) })
         .buffer_unordered(PROBE_CONCURRENCY);
     tokio::pin!(jobs);
@@ -254,6 +272,8 @@ async fn measure(
                     result.cf.push((index, elapsed));
                 }
             }
+            Probe::Worker(_) => result.worker_ok += usize::from(elapsed.is_some()),
+            Probe::Mtproto(_) => result.mtproto_ok += usize::from(elapsed.is_some()),
             Probe::Ws => result.ws = elapsed.is_some(),
         }
     }
@@ -265,20 +285,22 @@ async fn measure(
 
 async fn run_probe(dc: i16, probe: Probe, config: &Config, runtime: &Runtime) -> Option<Duration> {
     let start = Instant::now();
+    let dc_id = u32::from(dc.unsigned_abs());
+    let cf_opts = CfDialOpts {
+        cf_ips: runtime.cf_ips(),
+        disable_tls: config.cf_disable_tls,
+        fail_cooldown: runtime.cf_fail_cooldown(),
+    };
     let succeeded = tokio::time::timeout(PROBE_TIMEOUT, async {
         match probe {
             Probe::Tcp(addr) => probe_tcp(dc, addr, runtime).await.unwrap_or(false),
             Probe::Cf(index) => {
                 let WsConnectResult::Connected(ws) = connect_cf_proxy_record(
-                    &cf_record(u32::from(dc.unsigned_abs()), &config.cf_domains[index]),
+                    &cf_record(dc_id, &config.cf_domains[index]),
                     config.skip_tls_verify,
                     PROBE_TIMEOUT,
                     runtime.outbound(),
-                    CfDialOpts {
-                        cf_ips: runtime.cf_ips(),
-                        disable_tls: config.cf_disable_tls,
-                        fail_cooldown: runtime.cf_fail_cooldown(),
-                    },
+                    cf_opts,
                     config.cf_http_fallback,
                 )
                 .await
@@ -287,8 +309,51 @@ async fn run_probe(dc: i16, probe: Probe, config: &Config, runtime: &Runtime) ->
                 };
                 probe_ws(dc, ws).await
             }
+            Probe::Worker(index) => {
+                let Some(dst) = runtime
+                    .fallback_ip(dc_id)
+                    .or_else(|| config.dc_target_ip(dc_id))
+                else {
+                    return false;
+                };
+                let Some(ws) = connect_cf_worker_ws_for_dc_with_outbound_opts(
+                    &config.cf_worker_domains()[index],
+                    dst,
+                    dc_id,
+                    dc < 0,
+                    config.skip_tls_verify,
+                    PROBE_TIMEOUT,
+                    runtime.outbound(),
+                    cf_opts,
+                )
+                .await
+                else {
+                    return false;
+                };
+                probe_ws(dc, ws).await
+            }
+            Probe::Mtproto(index) => {
+                let Some(connection) = connect_mtproto_upstream(
+                    &config.mtproto_proxies[index],
+                    dc,
+                    ProtoTag::PaddedIntermediate,
+                    PROBE_TIMEOUT,
+                    runtime.outbound(),
+                )
+                .await
+                else {
+                    return false;
+                };
+                let reader = ClientReader::new(
+                    connection.reader,
+                    connection.faketls.then(PendingData::default),
+                );
+                let writer = ClientWriter::new(connection.writer, connection.faketls);
+                probe_stream(reader, writer, connection.enc, connection.dec)
+                    .await
+                    .unwrap_or(false)
+            }
             Probe::Ws => {
-                let dc_id = u32::from(dc.unsigned_abs());
                 let Some(ip) = runtime.direct_dc_target(config, dc_id) else {
                     return false;
                 };
@@ -315,29 +380,50 @@ async fn run_probe(dc: i16, probe: Probe, config: &Config, runtime: &Runtime) ->
 }
 
 async fn probe_tcp(dc: i16, addr: SocketAddr, runtime: &Runtime) -> std::io::Result<bool> {
-    let Ok(mut remote) = relay::connect(addr, runtime, PROBE_TIMEOUT).await else {
+    let Ok(remote) = relay::connect(addr, runtime, PROBE_TIMEOUT).await else {
         return Ok(false);
     };
     let init = generate_relay_init(ProtoTag::PaddedIntermediate, dc);
-    let (mut enc, mut dec) = build_raw_ciphers(&init);
+    let (enc, dec) = build_raw_ciphers(&init);
+    let (reader, writer) = remote.into_split();
+    let mut writer = ClientWriter::new(writer, false);
+    writer.write_all(&init).await?;
+    probe_stream(ClientReader::new(reader, None), writer, enc, dec).await
+}
+
+async fn probe_stream(
+    mut reader: ClientReader,
+    mut writer: ClientWriter,
+    mut enc: AesCtr256,
+    mut dec: AesCtr256,
+) -> std::io::Result<bool> {
     let request = build_req_pq_multi();
     let mut wire = request;
     enc.apply_keystream(&mut wire);
-    remote.write_all(&init).await?;
-    remote.write_all(&wire).await?;
-
-    let mut len = [0; 4];
-    remote.read_exact(&mut len).await?;
-    dec.apply_keystream(&mut len);
-    let n = u32::from_le_bytes(len) as usize;
-    if !(40..=1024).contains(&n) {
-        return Ok(false);
+    writer.write_all(&wire).await?;
+    let mut reply = [0; MAX_REPLY];
+    let mut filled = 0;
+    loop {
+        let n = reader.read(&mut reply[filled..]).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        dec.apply_keystream(&mut reply[filled..filled + n]);
+        filled += n;
+        if filled >= 4 {
+            let Some(length) = reply_length(&reply) else {
+                return Ok(false);
+            };
+            if filled >= length {
+                return Ok(matches_res_pq(&request, &reply[..length]));
+            }
+        }
     }
-    let mut reply = vec![0; n + 4];
-    reply[..4].copy_from_slice(&len);
-    remote.read_exact(&mut reply[4..]).await?;
-    dec.apply_keystream(&mut reply[4..]);
-    Ok(matches_res_pq(&request, &reply))
+}
+
+fn reply_length(reply: &[u8]) -> Option<usize> {
+    let length = u32::from_le_bytes(reply[..4].try_into().unwrap()) as usize;
+    (40..=MAX_REPLY - 4).contains(&length).then(|| length + 4)
 }
 
 async fn probe_ws(dc: i16, mut ws: TgWsStream) -> bool {
@@ -351,11 +437,23 @@ async fn probe_ws(dc: i16, mut ws: TgWsStream) -> bool {
     {
         return false;
     }
-    let Some(mut reply) = ws_recv(&mut ws).await else {
-        return false;
-    };
-    dec.apply_keystream(&mut reply);
-    matches_res_pq(&request, &reply)
+    let mut reply = Vec::new();
+    while let Some(mut message) = ws_recv(&mut ws).await {
+        if message.len() > MAX_REPLY - reply.len() {
+            return false;
+        }
+        dec.apply_keystream(&mut message);
+        reply.extend_from_slice(&message);
+        if reply.len() >= 4 {
+            let Some(length) = reply_length(&reply) else {
+                return false;
+            };
+            if reply.len() >= length {
+                return matches_res_pq(&request, &reply[..length]);
+            }
+        }
+    }
+    false
 }
 
 pub(crate) async fn check(config: &Config, runtime: &Runtime) -> bool {
@@ -366,21 +464,19 @@ pub(crate) async fn check(config: &Config, runtime: &Runtime) -> bool {
                 format!("{} ({}ms)", config.cf_domains[*index], duration.as_millis())
             });
             println!(
-                "  DC{}{}  TCP {}/{}  direct WS {}  CF {}",
+                "  DC{}{}  TCP {}/{}  direct WS {}  CF {}  Worker {}  MTProto {}",
                 dc.unsigned_abs(),
                 if dc < 0 { " media" } else { "" },
                 result.tcp_ok,
                 result.tcp_tested,
                 if result.ws { "OK" } else { "—" },
                 domain.as_deref().unwrap_or("—"),
+                result.worker_ok,
+                result.mtproto_ok,
             );
         }
     }
-    if !config.cf_worker_domains().is_empty() || !config.mtproto_proxies.is_empty() {
-        crate::check::run_check_with_outbound(config, runtime.outbound(), None).await
-    } else {
-        survey.has_reply()
-    }
+    survey.has_reply()
 }
 
 pub(crate) async fn monitor(
@@ -430,7 +526,9 @@ pub(crate) async fn monitor(
         tokio::select! {
             _ = pick.recv() => {}
             _ = tokio::time::sleep(delay) => {}
-            result = config_rx.changed() => if result.is_err() { return },
+            // The one-shot domain fetch can close its sender. The last
+            // configuration still serves until shutdown.
+            Ok(()) = config_rx.changed() => {}
         }
     }
 }
