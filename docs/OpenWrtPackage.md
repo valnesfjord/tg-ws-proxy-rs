@@ -42,9 +42,12 @@ UDP calls and traffic originating on the router follow the normal network path.
 Interception covers Telegram's published ranges, individual addresses from the
 built-in DC map, and addresses explicitly mapped with `--socks-dc`.
 
-The binary manages its own `inet tg_ws_proxy_rs` table, interception mark bit
-`0x20000000`, routing table and rule priority `10443`. An earlier policy that
-marks or destination-translates the connection takes precedence. The mode
+The binary manages its own `inet tg_ws_proxy_rs` table, packet mark
+`0x01000000`, routing table `10443` and rule priority `727`. Policy routing matches
+that exact mark on TCP received from the selected devices. Table `10443`
+contains only local routes for the Telegram destinations above. DNS and DoT
+on ports 53 and 853 use the router's DNS rules. An earlier policy that marks
+or destination-translates a connection takes precedence. The mode
 uses `/var/run/tg-ws-proxy-rs` for the process lock, firewall ownership and
 route status. The OpenWrt service prepares that directory for its dedicated
 user. A failed apply is rolled back. After an abrupt exit, the next start

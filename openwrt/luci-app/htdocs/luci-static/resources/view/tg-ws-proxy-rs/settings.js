@@ -423,7 +423,8 @@ return view.extend({
 		s = m.section(form.TypedSection);
 		s.render = function() {
 			if (!self.statusPollRegistered) {
-				poll.add(() => self.updateStatus());
+				const interval = transparentEnabled() ? Math.max(15, L.env.pollinterval || 5) : null;
+				poll.add(() => self.updateStatus(), interval);
 				self.statusPollRegistered = true;
 			}
 			return E('div', { class: 'cbi-section' }, [

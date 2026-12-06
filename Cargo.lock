@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "tg-ws-proxy-rs"
-version = "2.8.0"
+version = "2.8.1"
 dependencies = [
  "aes",
  "async-http-proxy",

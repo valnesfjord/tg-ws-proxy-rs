@@ -117,8 +117,15 @@ class Datagram(socketserver.BaseRequestHandler):
         server.sendto(data, self.client_address)
 
 
+class DnsRedirect(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"dns")
+
+
 if sys.argv[1] == "worker":
     Fixture(("127.0.0.1", 80), Worker).serve_forever()
+elif sys.argv[1] == "dns":
+    Fixture(("0.0.0.0", 1053), DnsRedirect).serve_forever()
 else:
     for ip in ("149.154.167.51", "95.161.76.100", "203.0.113.42"):
         ipv4 = Fixture((ip, 443), Telegram)

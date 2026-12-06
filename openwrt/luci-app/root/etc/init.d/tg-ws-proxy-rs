@@ -166,7 +166,7 @@ transparent_ready() {
 	local owner table
 	transparent_pid >/dev/null || return 1
 	owner="$(jsonfilter -i "$TRANSPARENT_STATE/transparent-owner.json" -e '@.owner' 2>/dev/null)" || return 1
-	table="$(nft -j list table inet tg_ws_proxy_rs 2>/dev/null)" || return 1
+	table="$(nft -j -t list table inet tg_ws_proxy_rs 2>/dev/null)" || return 1
 	[ -n "$owner" ] &&
 		[ "$(printf '%s\n' "$table" | jsonfilter -e '@.nftables[*].table.comment')" = "$NAME $owner" ]
 }
