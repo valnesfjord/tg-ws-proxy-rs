@@ -178,11 +178,17 @@ pick() {
 }
 
 start_service() {
-	local enabled transparent transparent_port secret log_level log_filter socks_enabled port socks_port capabilities outbound_mark
+	local enabled transparent transparent_port secret log_level log_filter socks_enabled port socks_port capabilities outbound_mark cf_transport
 
 	config_load "$CONFIG"
 	config_get_bool enabled "$SECTION" enabled 0
 	[ "$enabled" -eq 1 ] || return 0
+
+	config_get cf_transport "$SECTION" cf_transport tls
+	case "$cf_transport" in
+		tls|http_fallback|http) ;;
+		*) logger -t "$NAME" "invalid cf_transport; expected tls, http_fallback or http"; return 1 ;;
+	esac
 
 	config_get_bool transparent "$SECTION" transparent 0
 	if [ "$transparent" -eq 1 ]; then
@@ -303,6 +309,10 @@ start_service() {
 	append_env outbound_mark TG_OUTBOUND_MARK
 
 	append_bool_env danger_accept_invalid_certs TG_SKIP_TLS_VERIFY 0
+	case "$cf_transport" in
+		http_fallback) procd_append_param env TG_CF_HTTP_FALLBACK=true ;;
+		http) procd_append_param env TG_CF_DISABLE_TLS=true ;;
+	esac
 	append_bool_env cf_priority TG_CF_PRIORITY 0
 	append_bool_env cf_balance TG_CF_BALANCE 0
 	append_bool_env default_domains TG_DEFAULT_DOMAINS 0

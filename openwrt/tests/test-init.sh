@@ -339,4 +339,14 @@ if has_env 'TG_TRANSPARENT=true'; then
     exit 1
 fi
 
+for transport in unset tls http_fallback http; do
+    EVENTS=(); ENVS=()
+    if [[ "$transport" == unset ]]; then unset 'CFG[main.cf_transport]'; else CFG[main.cf_transport]=$transport; fi
+    start_service
+    if [[ "$transport" == http_fallback ]]; then has_env 'TG_CF_HTTP_FALLBACK=true'
+    elif has_env 'TG_CF_HTTP_FALLBACK=true'; then exit 1; fi
+    if [[ "$transport" == http ]]; then has_env 'TG_CF_DISABLE_TLS=true'
+    elif has_env 'TG_CF_DISABLE_TLS=true'; then exit 1; fi
+done
+
 printf 'PASS: init/UCI mapping\n'

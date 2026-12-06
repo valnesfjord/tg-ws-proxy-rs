@@ -187,7 +187,8 @@ Certificate failures, redirects and HTTP errors do not trigger this retry.
 The option applies to `--cf-domain` and `--default-domains`, including
 `--check` and pool refills. Worker and direct Telegram connections retain
 their configured transports. Each plaintext retry exposes the same metadata
-described above. The fallback is off by default.
+described above. The fallback is off by default. On OpenWrt, select the desired mode under
+**Routing → Cloudflare transport** in LuCI and click **Save & Apply**.
 
 ### `--cf-ip` — preferred Cloudflare edges
 
