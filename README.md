@@ -10,6 +10,10 @@
 Listens for Telegram Desktop's MTProto connections on a local port and
 tunnels them through WebSocket (TLS) connections to Telegram's DC servers.
 
+On an OpenWrt or Linux router, [transparent mode](#transparent-telegram-on-linux-and-openwrt)
+handles Telegram TCP traffic from selected LAN interfaces. Leave the proxy
+setting turned off in Telegram on those clients.
+
 Telegram channel: [@tg_ws_proxy_rs](https://t.me/tg_ws_proxy_rs).
 
 ```
@@ -101,10 +105,18 @@ Or use the `tg://proxy?...` link that is printed on startup.
 
 ## Transparent Telegram on Linux and OpenWrt
 
-Enable **Transparent Telegram mode** in LuCI to intercept Telegram TCP from
-selected LAN devices. On Linux, run `sudo tg-ws-proxy --transparent
---transparent-interface br-lan`. Telegram clients can connect directly with
-their app proxy turned off. See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram).
+On OpenWrt, install `ip-full` and `kmod-nft-tproxy` from your firmware feed.
+In LuCI, enable **Transparent Telegram mode**, select the incoming LAN
+interface (default `br-lan`), then click **Save & Apply**. Turn off the proxy
+in Telegram on the devices using that interface.
+
+On a Linux router, start the proxy with the incoming interface name:
+
+```sh
+sudo tg-ws-proxy --transparent --transparent-interface br-lan
+```
+
+See the [router setup guide](docs/OpenWrtPackage.md#transparent-telegram) for route checks and firewall configuration.
 
 ## Optional SOCKS5 input / Forkop
 
