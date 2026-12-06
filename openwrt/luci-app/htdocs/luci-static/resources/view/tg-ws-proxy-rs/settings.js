@@ -316,6 +316,9 @@ return view.extend({
 	},
 
 	updateLog() {
+		const log = document.getElementById('tg_ws_proxy_live_log');
+		if (!log || !log.getClientRects().length || document.hidden)
+			return Promise.resolve();
 		return fs.exec_direct('/sbin/logread', ['-e', SERVICE], 'text').then((text) => {
 			const node = document.getElementById('tg_ws_proxy_live_log');
 			if (!node)
@@ -337,8 +340,9 @@ return view.extend({
 	},
 
 	renderLogWidget() {
+		const interval = Math.max(transparentEnabled() ? 15 : 1, L.env.pollinterval || 5);
 		if (!this.logPollRegistered) {
-			poll.add(() => this.updateLog());
+			poll.add(() => this.updateLog(), interval);
 			this.logPollRegistered = true;
 		}
 		window.setTimeout(() => this.updateLog(), 0);
@@ -356,7 +360,7 @@ return view.extend({
 				style: 'max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word'
 			}, _('Collecting data...')),
 			E('div', { style: 'text-align:right' },
-				E('small', {}, _('Shows the latest 500 matching lines from OpenWrt logd. Refresh every %s seconds.').format(L.env.pollinterval)))
+				E('small', {}, _('Shows the latest 500 matching lines from OpenWrt logd. Refresh every %s seconds.').format(interval)))
 		]);
 	},
 
