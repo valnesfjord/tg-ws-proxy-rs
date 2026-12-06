@@ -172,17 +172,17 @@ PY
 }
 
 start_proxy --cf-worker-domain worker.example --cf-disable-tls --cf-ip 127.0.0.1 \
-    --dc-ip 4:198.18.0.2 --socks-dc 2:203.0.113.42
+    --transparent-mark 0x04000000 --dc-ip 4:198.18.0.2 --socks-dc 2:203.0.113.42
 wait_for_tcp
 
 route_via -4 198.18.0.2 wan mark 0x60000000 ipproto tcp dport 443
 route_via -6 fd42:2::2 wan mark 0x60000000 ipproto tcp dport 443
-route_via -4 149.154.167.51 wan mark 0x01000000 ipproto tcp dport 443
-route_via -4 198.18.0.2 wan from 192.0.2.2 iif lan mark 0x01000000 ipproto tcp
-route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x01000000 ipproto udp
-route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x41000000 ipproto tcp
-route_via -4 149.154.167.51 lo from 192.0.2.2 iif lan mark 0x01000000 ipproto tcp
-route_via -6 2001:67c:4e8:f002::a lo from fd42:1::2 iif lan mark 0x01000000 ipproto tcp
+route_via -4 149.154.167.51 wan mark 0x04000000 ipproto tcp dport 443
+route_via -4 198.18.0.2 wan from 192.0.2.2 iif lan mark 0x04000000 ipproto tcp
+route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x04000000 ipproto udp
+route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x44000000 ipproto tcp
+route_via -4 149.154.167.51 lo from 192.0.2.2 iif lan mark 0x04000000 ipproto tcp
+route_via -6 2001:67c:4e8:f002::a lo from fd42:1::2 iif lan mark 0x04000000 ipproto tcp
 ip netns exec "$router" python3 - <<'PY'
 import socket
 with socket.socket() as conn:
@@ -228,7 +228,9 @@ kill -KILL "$proxy_pid"
 for _ in {1..50}; do [[ ! -e "/proc/$proxy_pid" ]] && break; sleep .1; done
 proxy_pid=
 exchange 149.154.167.51 orig
-start_proxy --pinned-upstream tcp
+TG_TRANSPARENT_MARK=0x02000000 start_proxy --pinned-upstream tcp
+route_via -4 149.154.167.51 lo from 192.0.2.2 iif lan mark 0x02000000 ipproto tcp
+route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x04000000 ipproto tcp
 exchange 149.154.167.51 orig
 kill -TERM "$proxy_pid"
 for _ in {1..50}; do [[ ! -e "/proc/$proxy_pid" ]] && break; sleep .1; done
@@ -289,7 +291,13 @@ if (run_proxy --pinned-upstream tcp) >"$work/mark-collision.log" 2>&1; then
     echo "Expected a policy already matching the transparent mark to prevent startup" >&2
     exit 1
 fi
-grep -q 'conflicts with an existing' "$work/mark-collision.log"
+grep -q 'Choose another --transparent-mark' "$work/mark-collision.log"
+start_proxy --transparent-mark 0x04000000 --pinned-upstream cfworker "${worker_flags[@]}"
+exchange 149.154.167.51 work || { cat "$work/"*.log >&2; exit 1; }
+kill -TERM "$proxy_pid"
+wait "$proxy_pid"
+proxy_pid=
+ip -n "$router" rule show | grep -q '^2000:.*fwmark 0x1000000/0xff000000'
 ip -n "$router" rule del priority 2000 fwmark 0x01000000/0xff000000 lookup main
 empty_rules
 
@@ -315,7 +323,7 @@ SH
 chmod +x "$work/commands/nft"
 test_nft="$(command -v nft)"
 if (TEST_NFT="$test_nft" PATH="$work/commands:$PATH" \
-    run_proxy --pinned-upstream tcp) >"$work/rollback.log" 2>&1; then
+    run_proxy --transparent-mark 0x04000000 --pinned-upstream tcp) >"$work/rollback.log" 2>&1; then
     echo "Expected the injected rule apply error" >&2
     exit 1
 fi
@@ -364,4 +372,4 @@ for family in -4 -6; do
     ip -n "$router" "$family" rule show | grep -q '^5270:.*lookup 52'
 done
 
-printf 'PASS: transparent IPv4/IPv6, scoped routes and DNS bypass, 2.8.0 recovery, TCP health and replay, pins and FakeTLS checks, crash and flush recovery, concurrent startup, collision and rollback\n'
+printf 'PASS: transparent IPv4/IPv6, scoped routes and DNS bypass, 2.8.0 recovery, TCP health and replay, pins and FakeTLS checks, mark changes, crash and flush recovery, concurrent startup, collision and rollback\n'

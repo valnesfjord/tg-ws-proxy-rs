@@ -305,6 +305,7 @@ fi
 EVENTS=(); ENVS=(); CFG=(); LISTS=()
 CFG[main.enabled]=1
 CFG[main.transparent]=1
+CFG[main.transparent_mark]=0x04000000
 CFG[main.socks_enabled]=1
 CFG[main.listen_faketls_domain]=example.org
 LISTS[main.transparent_interface]=$'br-lan\nbr-guest'
@@ -316,6 +317,7 @@ has_event 'set:capabilities:/etc/capabilities/tg-ws-proxy-rs-transparent.json'
 has_env 'TG_TRANSPARENT=true'
 has_env 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
 has_env 'TG_TRANSPARENT_INTERFACE=br-lan,br-guest'
+has_env 'TG_TRANSPARENT_MARK=0x04000000'
 has_env 'TG_SOCKS_DC=-2:149.154.167.222'
 if has_env 'TG_SOCKS_ENABLED=true' || has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.org'; then
     printf 'FAIL: transparent service enabled a second listener\n' >&2

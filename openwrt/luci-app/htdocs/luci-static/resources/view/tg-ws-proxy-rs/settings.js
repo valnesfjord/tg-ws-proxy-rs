@@ -183,10 +183,19 @@ function validateDatatype(type, value, args) {
 	return validation.types[type].apply(stub, args || []) === true;
 }
 
-function validateOutboundMark(sectionId, value) {
+function validateFirewallMark(sectionId, value) {
 	if (!value || (/^(?:[0-9]+|0[xX][0-9a-fA-F]+)$/.test(value) && Number(value) <= 0xffffffff))
 		return true;
 	return _('Enter a 32-bit unsigned decimal or hexadecimal firewall mark (e.g. 0x100).');
+}
+
+function validateTransparentMark(sectionId, value) {
+	const valid = validateFirewallMark(sectionId, value);
+	if (!value || valid !== true)
+		return valid;
+	const mark = Number(value);
+	return mark > 0 && (mark & (mark - 1)) === 0
+		? true : _('Enter a firewall mark with exactly one bit set.');
 }
 
 function validateDcIp(sectionId, value) {
@@ -497,6 +506,12 @@ return view.extend({
 			return _('Enter a LAN interface name, for example br-lan.');
 		};
 
+		o = addValue(s, 'general', 'transparent_mark', _('Transparent firewall mark'),
+			_('Use one unused bit in decimal or hexadecimal.'), null, '0x01000000');
+		o.validate = validateTransparentMark;
+		o.depends('transparent', '1');
+		o.retain = true;
+
 		o = addValue(s, 'general', 'host', _('Listen address'), null,
 			'ipaddr', '0.0.0.0', '0.0.0.0');
 		o.rmempty = false;
@@ -576,7 +591,7 @@ return view.extend({
 			_('Comma-separated hosts, suffixes or CIDR ranges that bypass the outbound proxy.'));
 		o = addValue(s, 'routing', 'outbound_mark', _('Outbound firewall mark'),
 			_('Linux firewall mark for outbound TCP connections. Leave empty to disable.'), null, '0x100');
-		o.validate = validateOutboundMark;
+		o.validate = validateFirewallMark;
 		o = addFlag(s, 'routing', 'default_domains', _('Use default Cloudflare domains'), null, '0');
 		o = addFlag(s, 'routing', 'cf_priority', _('Prefer Cloudflare routes'),
 			_('Try Cloudflare Worker/proxy before direct Telegram WebSocket routes.'), '0');
