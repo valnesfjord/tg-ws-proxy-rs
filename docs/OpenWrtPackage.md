@@ -34,7 +34,14 @@ The equivalent Linux CLI is:
 sudo tg-ws-proxy --transparent --transparent-interface br-lan
 ```
 
-Use `TG_TRANSPARENT=true` and `TG_TRANSPARENT_INTERFACE=br-lan,br-guest` for
+To serve MTProto clients at the same time, set **Separate interception port**
+(UCI `transparent_port`) to a different port, such as 1444. **Listen port**
+then serves authenticated MTProto and LuCI shows its connection links.
+The equivalent CLI is `sudo tg-ws-proxy --port 1443 --transparent-port 1444`.
+For environment-based configuration use `TG_PORT=1443` and
+`TG_TRANSPARENT_PORT=1444`, leaving `TG_TRANSPARENT` unset.
+
+For interception alone, use `TG_TRANSPARENT=true` and `TG_TRANSPARENT_INTERFACE=br-lan,br-guest` for
 service environments. List only devices whose clients should use the bridge.
 The process needs `CAP_NET_ADMIN` and JSON-capable `nft` and iproute2 commands.
 The selected LAN firewall zones must accept the intercepted traffic as input.

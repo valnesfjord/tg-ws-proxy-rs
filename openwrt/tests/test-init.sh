@@ -324,4 +324,19 @@ if has_env 'TG_SOCKS_ENABLED=true' || has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.
     exit 1
 fi
 
+EVENTS=(); ENVS=()
+CFG[main.transparent_port]=443
+CFG[main.port]=1443
+CFG[main.secret]=00112233445566778899aabbccddeeff
+start_service
+has_event 'set:capabilities:/etc/capabilities/tg-ws-proxy-rs-transparent-bind.json'
+has_env 'TG_TRANSPARENT_PORT=443'
+has_env 'TG_PORT=1443'
+has_env 'TG_SECRET=00112233445566778899aabbccddeeff'
+has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.org'
+if has_env 'TG_TRANSPARENT=true'; then
+    echo 'FAIL: separate interception port selected standalone mode' >&2
+    exit 1
+fi
+
 printf 'PASS: init/UCI mapping\n'

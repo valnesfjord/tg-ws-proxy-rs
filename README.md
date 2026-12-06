@@ -10,6 +10,10 @@
 Listens for Telegram Desktop's MTProto connections on a local port and
 tunnels them through WebSocket (TLS) connections to Telegram's DC servers.
 
+On an OpenWrt or Linux router, [transparent mode](#transparent-telegram-on-linux-and-openwrt)
+handles Telegram TCP traffic from selected LAN interfaces. Leave the proxy
+setting turned off in Telegram on those clients.
+
 Telegram channel: [@tg_ws_proxy_rs](https://t.me/tg_ws_proxy_rs).
 
 ```
@@ -101,10 +105,22 @@ Or use the `tg://proxy?...` link that is printed on startup.
 
 ## Transparent Telegram on Linux and OpenWrt
 
-Enable **Transparent Telegram mode** in LuCI to intercept Telegram TCP from
-selected LAN devices. On Linux, run `sudo tg-ws-proxy --transparent
---transparent-interface br-lan`. Telegram clients can connect directly with
-their app proxy turned off. See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram).
+On OpenWrt, install `ip-full` and `kmod-nft-tproxy` from your firmware feed.
+In LuCI, enable **Transparent Telegram mode**, select the incoming LAN
+interface (default `br-lan`), then click **Save & Apply**. Turn off the proxy
+in Telegram on the devices using that interface.
+
+On a Linux router, start the proxy with the incoming interface name:
+
+```sh
+sudo tg-ws-proxy --transparent --transparent-interface br-lan
+```
+
+To keep an MTProto listener on port 1443 and intercept LAN traffic on port 1444
+in the same process, run `sudo tg-ws-proxy --port 1443 --transparent-port 1444`.
+In LuCI, enable transparent mode and set **Separate interception port** to 1444.
+
+See the [router setup guide](docs/OpenWrtPackage.md#transparent-telegram) for route checks and firewall configuration.
 
 ## Optional SOCKS5 input / Forkop
 
@@ -274,6 +290,7 @@ tg-ws-proxy [OPTIONS]
 | `--secret <HEX>` | random | 32 hex-char MTProto secret (repeatable / comma-separated for per-user secrets) |
 | `--listen-faketls-domain <DOMAIN>` | — | Accept inbound clients with `ee` FakeTLS and advertise this SNI domain in the link |
 | `--transparent` | off | Intercept Telegram TCP from LAN with Linux TPROXY on `--port` (`TG_TRANSPARENT`). See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram). |
+| `--transparent-port <PORT>` | unset | Keep MTProto on `--port` and intercept LAN traffic on this separate port (`TG_TRANSPARENT_PORT`). |
 | `--transparent-interface <IFACE>` | `br-lan` | Incoming LAN interface for `--transparent`. Repeat the flag or separate interface names with commas (`TG_TRANSPARENT_INTERFACE`). |
 | `--transparent-mark <MARK>` | `0x01000000` | Firewall mark for transparent interception. Use one unused bit in decimal or hexadecimal (`TG_TRANSPARENT_MARK`). |
 | `--socks-enabled` | off | Also listen for Telegram over SOCKS5, no authentication (see [docs/Forkop.md](docs/Forkop.md)) |

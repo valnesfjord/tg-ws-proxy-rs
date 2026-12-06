@@ -201,6 +201,10 @@ pub struct Config {
     #[arg(long, env = "TG_TRANSPARENT", conflicts_with_all = ["socks_enabled", "listen_faketls_domain", "check_listener"])]
     pub transparent: bool,
 
+    /// Add a Linux TPROXY listener alongside MTProto, using a distinct port.
+    #[arg(long, env = "TG_TRANSPARENT_PORT", conflicts_with = "transparent", value_parser = clap::value_parser!(u16).range(1..))]
+    pub transparent_port: Option<u16>,
+
     /// LAN interfaces for --transparent. Repeat or supply a comma-separated list.
     #[arg(
         long,
@@ -801,6 +805,11 @@ fn parse_transparent_mark(value: &str) -> Result<u32, String> {
 }
 
 impl Config {
+    pub fn interception_port(&self) -> Option<u16> {
+        self.transparent_port
+            .or(self.transparent.then_some(self.port))
+    }
+
     /// Parse configuration from CLI arguments.
     pub fn from_args() -> Self {
         Self::parse().with_defaults()
@@ -1004,7 +1013,7 @@ impl Config {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn transparent_default_domains(&self) -> bool {
-        self.transparent
+        self.interception_port().is_some()
             && self.cf_domains.is_empty()
             && self.cf_worker_domains.is_empty()
             && self.mtproto_proxies.is_empty()

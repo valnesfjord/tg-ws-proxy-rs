@@ -11,13 +11,13 @@ server="tgt-s-$$"
 proxy_pid=
 server_pid=
 worker_pid=
-mtproto_pid=
 dns_pid=
+held_client=
 racers=()
 
 cleanup() {
     local pid
-    for pid in "$proxy_pid" "$worker_pid" "$server_pid" "$mtproto_pid" "$dns_pid" "${racers[@]}"; do
+    for pid in "$proxy_pid" "$worker_pid" "$server_pid" "$dns_pid" "$held_client" "${racers[@]}"; do
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     done
     for ns in "$router" "$client" "$server"; do ip netns del "$ns" 2>/dev/null || true; done
@@ -79,6 +79,7 @@ table inet dns_redirect {
 }
 NFT
 
+inbound_flags=(--transparent)
 run_proxy() {
     # shellcheck disable=SC2016 # The inner shell expands its own arguments.
     exec ip netns exec "$router" unshare -m sh -c '
@@ -89,7 +90,7 @@ run_proxy() {
         mount --bind "$1" /var/run/tg-ws-proxy-rs
         shift
         exec "$@"
-    ' sh "${TEST_STATE:-$work/state}" "$binary" --transparent --transparent-interface lan \
+    ' sh "${TEST_STATE:-$work/state}" "$binary" "${inbound_flags[@]}" --transparent-interface lan \
         --no-outbound-proxy --pool-size 0 "$@"
 }
 
@@ -261,20 +262,38 @@ fi
 
 secret=00112233445566778899aabbccddeeff
 hostname=fixture.example
-ip netns exec "$router" "$binary" --host 127.0.0.1 --port 49152 --secret "$secret" \
-    --listen-faketls-domain "$hostname" --pinned-upstream tcp --pool-size 0 --no-outbound-proxy \
-    >"$work/mtproto.log" 2>&1 &
-mtproto_pid=$!
-for _ in {1..50}; do
-    grep -q 'Listening on' "$work/mtproto.log" && break
-    sleep .1
-done
+inbound_flags=(--transparent-port 1444)
+start_proxy --host 127.0.0.1 --port 49152 --secret "$secret" \
+    --listen-faketls-domain "$hostname" --pinned-upstream tcp
+inbound_flags=(--transparent)
+# Keep an intercepted connection open while the authenticated FakeTLS check runs.
+ip netns exec "$client" python3 - "$work" <<'PYCLIENT' &
+import pathlib, socket, sys, time
+work = pathlib.Path(sys.argv[1])
+with socket.create_connection(("149.154.167.51", 443), timeout=5) as conn:
+    conn.sendall(b"\xef\x01test")
+    assert conn.makefile("rb").read(5) == b"\x01orig"
+    (work / "intercept-ready").touch()
+    for _ in range(300):
+        if (work / "mtproto-checked").exists():
+            break
+        time.sleep(.1)
+    else:
+        sys.exit("MTProto check timed out")
+PYCLIENT
+held_client=$!
+for _ in {1..50}; do [[ -e "$work/intercept-ready" ]] && break; sleep .1; done
+[[ -e "$work/intercept-ready" ]]
 hostname_hex="$(python3 -c 'import sys; print(sys.argv[1].encode().hex())' "$hostname")"
 (run_proxy --check --pinned-upstream mtproto --mtproto-proxy "127.0.0.1:49152:ee${secret}${hostname_hex}") \
-    >"$work/check-mtproto.log" 2>&1 || { cat "$work/check-mtproto.log" "$work/mtproto.log" >&2; exit 1; }
-kill -TERM "$mtproto_pid"
-wait "$mtproto_pid" || [[ "$?" -eq 143 ]]
-mtproto_pid=
+    >"$work/check-mtproto.log" 2>&1 || { cat "$work/check-mtproto.log" "$work/proxy.log" >&2; exit 1; }
+touch "$work/mtproto-checked"
+wait "$held_client"
+held_client=
+kill -TERM "$proxy_pid"
+wait "$proxy_pid"
+proxy_pid=
+empty_rules
 
 ip -n "$router" rule add priority 727 lookup main
 if (run_proxy --pinned-upstream tcp) >"$work/collision.log" 2>&1; then

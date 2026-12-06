@@ -242,26 +242,31 @@ impl Planned {
 /// The one place a listener protocol is registered: the server binds these
 /// and `--print-links` describes them. `Err` carries the unparsable address.
 pub(crate) fn planned(config: &Config) -> Result<Vec<Planned>, String> {
-    if config.transparent {
+    #[allow(unused_mut)] // Linux appends TPROXY sockets.
+    let mut listeners = if config.transparent {
+        Vec::new()
+    } else {
+        explicit_listeners(config)?
+    };
+    if let Some(_port) = config.interception_port() {
         #[cfg(not(target_os = "linux"))]
         return Err("--transparent requires Linux".into());
         #[cfg(target_os = "linux")]
         {
             use std::net::{Ipv4Addr, Ipv6Addr};
-
             crate::transparent::validate(config)?;
-            return Ok(vec![
-                Planned::new(
-                    SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), config.port),
-                    transparent::Transparent,
-                ),
-                Planned::new(
-                    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), config.port),
-                    transparent::Transparent,
-                ),
-            ]);
+            for addr in [
+                SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), _port),
+                SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), _port),
+            ] {
+                listeners.push(Planned::new(addr, transparent::Transparent));
+            }
         }
     }
+    Ok(listeners)
+}
+
+fn explicit_listeners(config: &Config) -> Result<Vec<Planned>, String> {
     let host = config.bind_host();
     let mtproto = format!("{}:{}", host, config.port);
     let addr = host
