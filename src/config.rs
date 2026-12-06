@@ -174,6 +174,8 @@ fn parse_dc_ip(s: &str) -> Result<(u32, String), String> {
     Ok((dc, ip_s.to_string()))
 }
 
+pub(crate) const DEFAULT_TRANSPARENT_MARK: u32 = 0x01000000;
+
 #[derive(Parser, Clone, Debug)]
 #[command(
     name = "tg-ws-proxy",
@@ -207,6 +209,11 @@ pub struct Config {
         default_value = "br-lan"
     )]
     pub transparent_interface: Vec<String>,
+
+    /// Firewall mark for transparent interception. Use one unused bit in decimal or 0x-prefixed hex.
+    #[arg(long, value_name = "MARK", env = "TG_TRANSPARENT_MARK",
+        default_value_t = DEFAULT_TRANSPARENT_MARK, value_parser = parse_transparent_mark)]
+    pub transparent_mark: u32,
 
     /// Enable a separate, unauthenticated Telegram-only SOCKS5 listener.
     #[arg(long, env = "TG_SOCKS_ENABLED")]
@@ -705,7 +712,7 @@ pub struct Config {
     pub no_proxy: Option<String>,
 
     /// Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex.
-    #[arg(long = "outbound-mark", value_name = "MARK", env = "TG_OUTBOUND_MARK", value_parser = parse_outbound_mark)]
+    #[arg(long = "outbound-mark", value_name = "MARK", env = "TG_OUTBOUND_MARK", value_parser = parse_firewall_mark)]
     pub outbound_mark: Option<u32>,
 
     #[arg(skip)]
@@ -769,7 +776,7 @@ pub fn split_cli_args(line: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-fn parse_outbound_mark(value: &str) -> Result<u32, String> {
+fn parse_firewall_mark(value: &str) -> Result<u32, String> {
     let (digits, radix) = match value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
@@ -783,6 +790,14 @@ fn parse_outbound_mark(value: &str) -> Result<u32, String> {
         return Ok(mark);
     }
     Err("expected an unsigned 32-bit decimal or 0x-prefixed hexadecimal mark".into())
+}
+
+fn parse_transparent_mark(value: &str) -> Result<u32, String> {
+    let mark = parse_firewall_mark(value)?;
+    if mark.is_power_of_two() {
+        return Ok(mark);
+    }
+    Err("expected a firewall mark with exactly one bit set".into())
 }
 
 impl Config {

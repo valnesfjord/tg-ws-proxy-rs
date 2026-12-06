@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
+use std::net::IpAddr;
 use std::num::ParseIntError;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -17,15 +18,17 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::warn;
 
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_TRANSPARENT_MARK};
 use crate::inbound::socks::{TELEGRAM_RANGES, is_telegram};
 
 const STATE_DIR: &str = "/var/run/tg-ws-proxy-rs";
 const NFT_TABLE: &str = "tg_ws_proxy_rs";
-const MARK: u32 = 0x20000000;
-const MARK_MATCH: &str = "0x20000000/0x20000000";
+const LEGACY_MARK: u32 = 0x20000000;
 const ROUTE_TABLE: &str = "10443";
-const RULE_PRIORITY: &str = "10443";
+// Packets already accepted by TPROXY must reach their socket before a broad
+// policy lookup (such as Tailscale's table 52) can route them onward.
+const RULE_PRIORITY: &str = "727";
+const LEGACY_RULE_PRIORITY: &str = "10443";
 const ROUTE_PROTOCOL: &str = "242";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,8 +39,14 @@ pub(crate) fn validate(config: &Config) -> Result<(), String> {
     if config.port == 0 {
         return Err("--transparent requires a nonzero --port".into());
     }
-    if config.outbound_mark.is_some_and(|mark| mark & MARK != 0) {
-        return Err("--outbound-mark overlaps the transparent interception bit 0x20000000".into());
+    let mark = config.transparent_mark;
+    if !mark.is_power_of_two() {
+        return Err("--transparent-mark requires exactly one bit set".into());
+    }
+    if config.outbound_mark == Some(mark) {
+        return Err(format!(
+            "--outbound-mark equals the transparent mark {mark:#010x}"
+        ));
     }
     if config.transparent_interface.is_empty()
         || config.transparent_interface.iter().any(|name| {
@@ -60,11 +69,18 @@ pub(crate) struct Firewall {
     _lock: File,
     owner: String,
     v6: bool,
+    mark: u32,
     namespace: u64,
     start_ticks: u64,
     claimed: bool,
     journal_path: PathBuf,
     status_path: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Routing {
+    Legacy,
+    Scoped(u32),
 }
 
 impl Firewall {
@@ -115,7 +131,22 @@ impl Firewall {
                     ));
                 }
                 let claimed = saved["claimed"].as_bool().unwrap_or(false);
-                remove_objects(owner, v6, claimed).await?;
+                let routing = if saved["scoped"].as_bool() == Some(true) {
+                    let mark = match saved.get("mark") {
+                        None => DEFAULT_TRANSPARENT_MARK,
+                        Some(value) => value
+                            .as_u64()
+                            .and_then(|value| u32::try_from(value).ok())
+                            .filter(|mark| mark.is_power_of_two())
+                            .ok_or_else(|| {
+                                io::Error::other("invalid mark in transparent firewall journal")
+                            })?,
+                    };
+                    Routing::Scoped(mark)
+                } else {
+                    Routing::Legacy
+                };
+                remove_objects(owner, v6, claimed, routing).await?;
                 fs::remove_file(&journal_path)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -125,8 +156,15 @@ impl Firewall {
 
         let owner = format!("{:016x}", rand::random::<u64>());
         let claim = table_claim(&owner);
-        let rules = ruleset(config, v6);
-        check_available(v6).await?;
+        let interfaces: BTreeSet<_> = config
+            .transparent_interface
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let destinations = telegram_destinations(config);
+        let mark = config.transparent_mark;
+        let rules = ruleset(config.port, mark, &interfaces, &destinations, v6);
+        check_available(v6, mark).await?;
         let batch = format!("{claim}\n{rules}");
         command("nft", &["--check", "-f", "-"], Some(batch.as_bytes())).await?;
         let stat = fs::read_to_string("/proc/self/stat")?;
@@ -139,6 +177,7 @@ impl Firewall {
             _lock: lock,
             owner,
             v6,
+            mark,
             namespace,
             start_ticks,
             claimed: false,
@@ -146,7 +185,10 @@ impl Firewall {
             status_path,
         };
         firewall.write_journal()?;
-        if let Err(error) = firewall.apply(&claim, &rules).await {
+        if let Err(error) = firewall
+            .apply(&claim, &rules, &interfaces, &destinations)
+            .await
+        {
             if let Err(cleanup) = firewall.remove().await {
                 warn!(%cleanup, "could not roll back transparent rules; keeping the ownership journal");
             }
@@ -160,20 +202,35 @@ impl Firewall {
             &self.journal_path,
             &json!({
                 "owner": self.owner, "ipv6": self.v6, "namespace": self.namespace,
-                "start_ticks": self.start_ticks, "claimed": self.claimed,
+                "start_ticks": self.start_ticks, "claimed": self.claimed, "scoped": true,
+                "mark": self.mark,
             }),
         )
     }
 
-    async fn apply(&mut self, claim: &str, rules: &str) -> io::Result<()> {
+    async fn apply(
+        &mut self,
+        claim: &str,
+        rules: &str,
+        interfaces: &BTreeSet<&str>,
+        destinations: &[(IpAddr, u8)],
+    ) -> io::Result<()> {
         // State directories can differ between mounts that share a network
         // namespace. Only the owner of the nft table may add policy routes.
         command("nft", &[claim], None).await?;
         self.claimed = true;
         self.write_journal()?;
         for family in families(self.v6) {
-            change_route(family, "add").await?;
-            change_rule(family, "add").await?;
+            let mut batch = String::new();
+            for &(addr, prefix) in destinations {
+                if addr.is_ipv4() == (family == "-4") {
+                    append_route(&mut batch, "add", &format!("{addr}/{prefix}"));
+                }
+            }
+            for interface in interfaces {
+                append_rule(&mut batch, "add", Some((interface, self.mark)));
+            }
+            command("ip", &[family, "-batch", "-"], Some(batch.as_bytes())).await?;
         }
         command("nft", &["-f", "-"], Some(rules.as_bytes())).await?;
         write_status(
@@ -188,7 +245,13 @@ impl Firewall {
 
     pub(crate) async fn remove(&self) -> io::Result<()> {
         let status = remove_file(&self.status_path);
-        remove_objects(&self.owner, self.v6, self.claimed).await?;
+        remove_objects(
+            &self.owner,
+            self.v6,
+            self.claimed,
+            Routing::Scoped(self.mark),
+        )
+        .await?;
         remove_file(&self.journal_path)?;
         status
     }
@@ -202,10 +265,29 @@ fn table_claim(owner: &str) -> String {
     format!("create table inet {NFT_TABLE} {{ comment \"tg-ws-proxy-rs {owner}\"; }}")
 }
 
-fn ruleset(config: &Config, ipv6: bool) -> String {
-    let mut interfaces = config.transparent_interface.clone();
-    interfaces.sort_unstable();
-    interfaces.dedup();
+fn telegram_destinations(config: &Config) -> Vec<(IpAddr, u8)> {
+    let exact = super::mapped_destinations(config)
+        .map(|(_, ip)| ip)
+        .filter(|&ip| !is_telegram(ip))
+        .collect::<BTreeSet<_>>();
+    TELEGRAM_RANGES
+        .iter()
+        .copied()
+        .chain(
+            exact
+                .into_iter()
+                .map(|addr| (addr, if addr.is_ipv4() { 32 } else { 128 })),
+        )
+        .collect()
+}
+
+fn ruleset(
+    port: u16,
+    mark: u32,
+    interfaces: &BTreeSet<&str>,
+    destinations: &[(IpAddr, u8)],
+    ipv6: bool,
+) -> String {
     let interfaces = interfaces
         .iter()
         .map(|name| format!("\"{name}\""))
@@ -213,24 +295,14 @@ fn ruleset(config: &Config, ipv6: bool) -> String {
         .join(", ");
     let mut table =
         format!("add set inet {NFT_TABLE} lan {{ type ifname; elements = {{ {interfaces} }}; }}\n");
-    let exact = super::mapped_destinations(config)
-        .map(|(_, ip)| ip)
-        .filter(|&ip| !is_telegram(ip))
-        .collect::<BTreeSet<_>>();
     for (version, family) in [(4, "ip"), (6, "ip6")]
         .into_iter()
         .take(if ipv6 { 2 } else { 1 })
     {
-        let networks = TELEGRAM_RANGES
+        let networks = destinations
             .iter()
             .filter(|(addr, _)| addr.is_ipv4() == (version == 4))
             .map(|(addr, prefix)| format!("{addr}/{prefix}"))
-            .chain(
-                exact
-                    .iter()
-                    .filter(|addr| addr.is_ipv4() == (version == 4))
-                    .map(ToString::to_string),
-            )
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(table, "add set inet {NFT_TABLE} {family}_telegram {{ type ipv{version}_addr; flags interval; elements = {{ {networks} }}; }}").unwrap();
@@ -240,6 +312,7 @@ fn ruleset(config: &Config, ipv6: bool) -> String {
     for expression in [
         "iifname != @lan return",
         "meta l4proto != tcp return",
+        "tcp dport { 53, 853 } return",
         "meta mark != 0 return",
         "ct status dnat return",
         "fib daddr type local return",
@@ -252,39 +325,48 @@ fn ruleset(config: &Config, ipv6: bool) -> String {
     {
         // Remember the flows we actually intercepted so turning the service
         // on does not redirect the middle of an existing forwarded stream.
-        let port = config.port;
         let redirect = format!("tproxy {family} to {local}:{port}");
-        writeln!(table, "{rule} {family} daddr @{family}_telegram meta l4proto tcp ct mark & {MARK:#x} != 0 {redirect} meta mark set {MARK:#x} accept").unwrap();
-        writeln!(table, "{rule} {family} daddr @{family}_telegram ct state new tcp flags & (syn | ack) == syn {redirect} ct mark set ct mark | {MARK:#x} meta mark set {MARK:#x} accept").unwrap();
+        writeln!(table, "{rule} {family} daddr @{family}_telegram meta l4proto tcp ct mark & {mark:#x} != 0 {redirect} meta mark set {mark:#x} accept").unwrap();
+        writeln!(table, "{rule} {family} daddr @{family}_telegram ct state new tcp flags & (syn | ack) == syn {redirect} ct mark set ct mark | {mark:#x} meta mark set {mark:#x} accept").unwrap();
     }
     table
 }
 
-async fn check_available(ipv6: bool) -> io::Result<()> {
+async fn check_available(ipv6: bool, mark: u32) -> io::Result<()> {
     if nft_has_table().await? {
         return Err(io::Error::other(format!(
             "nft table inet {NFT_TABLE} is already in use"
         )));
     }
     for family in families(ipv6) {
-        if ip_rules(family).await?.iter().any(|rule| {
+        let rules = ip_rules(family).await?;
+        if rules.iter().any(|rule| {
             number(&rule["priority"]) == number_str(RULE_PRIORITY).ok()
                 || number(&rule["table"]) == number_str(ROUTE_TABLE).ok()
-                || number(&rule["fwmark"]).is_some_and(|mark| mark & u64::from(MARK) != 0)
         }) || ip_routes(family)
             .await?
             .iter()
             .any(|route| number(&route["table"]) == number_str(ROUTE_TABLE).ok())
         {
             return Err(io::Error::other(format!(
-                "transparent policy route {family} conflicts with an existing mark, priority or table"
+                "transparent policy route {family} conflicts with an existing priority or table"
+            )));
+        }
+        if rules.iter().any(|rule| claims_mark(rule, mark)) {
+            return Err(io::Error::other(format!(
+                "transparent mark {mark:#010x} on {family} conflicts with an existing rule. Choose another --transparent-mark"
             )));
         }
     }
     Ok(())
 }
 
-async fn remove_objects(owner: &str, ipv6: bool, claimed: bool) -> io::Result<()> {
+async fn remove_objects(
+    owner: &str,
+    ipv6: bool,
+    claimed: bool,
+    routing: Routing,
+) -> io::Result<()> {
     if !nft_has_table().await? {
         if !claimed {
             return Ok(());
@@ -309,36 +391,80 @@ async fn remove_objects(owner: &str, ipv6: bool, claimed: bool) -> io::Result<()
     command("nft", &["flush", "table", "inet", NFT_TABLE], None).await?;
     let mut result = Ok(());
     for family in families(ipv6) {
-        let rule = match ip_rules(family).await {
-            Ok(rules) if rules.iter().any(owned_rule) => change_rule(family, "del").await,
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        };
-        let route = match ip_routes(family).await {
-            Ok(routes) if routes.iter().any(owned_route) => change_route(family, "del").await,
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        };
-        result = result.and(rule).and(route);
+        result = result.and(remove_routing(family, routing).await);
     }
     result?;
     command("nft", &["delete", "table", "inet", NFT_TABLE], None).await?;
     Ok(())
 }
 
-fn owned_rule(rule: &Value) -> bool {
-    number(&rule["priority"]) == number_str(RULE_PRIORITY).ok()
+async fn remove_routing(family: &str, routing: Routing) -> io::Result<()> {
+    let mut batch = String::new();
+    for rule in ip_rules(family).await? {
+        if owned_rule(&rule, routing) {
+            let scoped = match routing {
+                Routing::Legacy => None,
+                Routing::Scoped(mark) => Some((rule["iif"].as_str().unwrap(), mark)),
+            };
+            append_rule(&mut batch, "del", scoped);
+        }
+    }
+    for route in ip_routes(family).await? {
+        if owned_route(&route)
+            && let Some(prefix) = route["dst"].as_str()
+            && (prefix == "default") == (routing == Routing::Legacy)
+        {
+            append_route(&mut batch, "del", prefix);
+        }
+    }
+    if !batch.is_empty() {
+        command(
+            "ip",
+            &[family, "-force", "-batch", "-"],
+            Some(batch.as_bytes()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn claims_mark(rule: &Value, mark: u32) -> bool {
+    let mask = number(&rule["fwmask"]).unwrap_or(u32::MAX.into());
+    let wanted = u64::from(mark) & mask;
+    wanted != 0 && number(&rule["fwmark"]).is_some_and(|mark| mark & mask == wanted)
+}
+
+fn owned_rule(rule: &Value, routing: Routing) -> bool {
+    let mask = number(&rule["fwmask"]).unwrap_or(u32::MAX.into());
+    let priority = match routing {
+        Routing::Legacy => LEGACY_RULE_PRIORITY,
+        Routing::Scoped(_) => RULE_PRIORITY,
+    };
+    let owned = number(&rule["priority"]) == number_str(priority).ok()
         && number(&rule["table"]) == number_str(ROUTE_TABLE).ok()
-        && number(&rule["protocol"]) == number_str(ROUTE_PROTOCOL).ok()
-        && number(&rule["fwmark"]) == Some(MARK.into())
-        && number(&rule["fwmask"]) == Some(MARK.into())
+        && number(&rule["protocol"]) == number_str(ROUTE_PROTOCOL).ok();
+    owned
+        && match routing {
+            Routing::Legacy => {
+                number(&rule["fwmark"]) == Some(LEGACY_MARK.into())
+                    && mask == u64::from(LEGACY_MARK)
+                    && rule["iif"].is_null()
+                    && rule["ipproto"].is_null()
+            }
+            Routing::Scoped(mark) => {
+                number(&rule["fwmark"]) == Some(mark.into())
+                    && mask == u64::from(u32::MAX)
+                    && rule["iif"].is_string()
+                    && (matches!(rule["ipproto"].as_str(), Some("tcp" | "ipproto-6"))
+                        || number(&rule["ipproto"]) == Some(libc::IPPROTO_TCP as u64))
+            }
+        }
 }
 
 fn owned_route(route: &Value) -> bool {
     number(&route["table"]) == number_str(ROUTE_TABLE).ok()
         && number(&route["protocol"]) == number_str(ROUTE_PROTOCOL).ok()
         && number(&route["type"]) == Some(libc::RTN_LOCAL.into())
-        && route["dst"] == "default"
         && route["dev"] == "lo"
 }
 
@@ -352,48 +478,29 @@ fn number_str(value: &str) -> Result<u64, ParseIntError> {
         .map_or_else(|| value.parse(), |hex| u64::from_str_radix(hex, 16))
 }
 
-async fn change_rule(family: &str, action: &str) -> io::Result<()> {
-    command(
-        "ip",
-        &[
-            family,
-            "rule",
-            action,
-            "priority",
-            RULE_PRIORITY,
-            "fwmark",
-            MARK_MATCH,
-            "lookup",
-            ROUTE_TABLE,
-            "protocol",
-            ROUTE_PROTOCOL,
-        ],
-        None,
-    )
-    .await?;
-    Ok(())
+fn append_rule(batch: &mut String, action: &str, scoped: Option<(&str, u32)>) {
+    if let Some((interface, mark)) = scoped {
+        write!(
+            batch,
+            "rule {action} priority {RULE_PRIORITY} fwmark {mark:#x} iif {interface} ipproto tcp"
+        )
+        .unwrap();
+    } else {
+        write!(
+            batch,
+            "rule {action} priority {LEGACY_RULE_PRIORITY} fwmark {LEGACY_MARK:#x}/{LEGACY_MARK:#x}"
+        )
+        .unwrap();
+    }
+    writeln!(batch, " lookup {ROUTE_TABLE} protocol {ROUTE_PROTOCOL}").unwrap();
 }
 
-async fn change_route(family: &str, action: &str) -> io::Result<()> {
-    command(
-        "ip",
-        &[
-            family,
-            "route",
-            action,
-            "local",
-            "default",
-            "dev",
-            "lo",
-            "table",
-            ROUTE_TABLE,
-            "proto",
-            ROUTE_PROTOCOL,
-        ],
-        None,
+fn append_route(batch: &mut String, action: &str, prefix: &str) {
+    writeln!(
+        batch,
+        "route {action} local {prefix} dev lo table {ROUTE_TABLE} proto {ROUTE_PROTOCOL}"
     )
-    .await?;
-    Ok(())
+    .unwrap();
 }
 
 async fn nft_has_table() -> io::Result<bool> {

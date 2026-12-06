@@ -21,6 +21,27 @@ fn transparent_is_opt_in_and_accepts_multiple_lan_interfaces() {
     );
     assert!(Config::try_parse_from(["tg-ws-proxy", "--transparent", "--socks-enabled"]).is_err());
 }
+
+#[test]
+fn transparent_mark_accepts_only_one_firewall_bit() {
+    let default = Config::try_parse_from(["tg-ws-proxy", "--transparent"]).unwrap();
+    assert_eq!(default.transparent_mark, 0x01000000);
+    for (input, expected) in [
+        ("0x04000000", 0x04000000),
+        ("67108864", 0x04000000),
+        ("0x80000000", 0x80000000),
+    ] {
+        let config = Config::try_parse_from(["tg-ws-proxy", "--transparent-mark", input]).unwrap();
+        assert_eq!(config.transparent_mark, expected);
+    }
+    for input in ["0", "0x0727", "4294967296"] {
+        assert!(
+            Config::try_parse_from(["tg-ws-proxy", "--transparent-mark", input]).is_err(),
+            "{input}"
+        );
+    }
+}
+
 #[test]
 fn both_ipv6_wildcard_spellings_advertise_a_concrete_address() {
     let advertised = |host: &str| {

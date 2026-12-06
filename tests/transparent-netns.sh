@@ -12,11 +12,12 @@ proxy_pid=
 server_pid=
 worker_pid=
 mtproto_pid=
+dns_pid=
 racers=()
 
 cleanup() {
     local pid
-    for pid in "$proxy_pid" "$worker_pid" "$server_pid" "$mtproto_pid" "${racers[@]}"; do
+    for pid in "$proxy_pid" "$worker_pid" "$server_pid" "$mtproto_pid" "$dns_pid" "${racers[@]}"; do
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     done
     for ns in "$router" "$client" "$server"; do ip netns del "$ns" 2>/dev/null || true; done
@@ -28,7 +29,10 @@ for ns in "$router" "$client" "$server"; do
     ip netns add "$ns"
     ip -n "$ns" link set lo up
 done
-ip -n "$router" link add lan type veth peer name eth netns "$client"
+ip -n "$router" link add lan type bridge
+ip -n "$router" link add lan-port type veth peer name eth netns "$client"
+ip -n "$router" link set lan-port master lan
+ip -n "$router" link set lan-port up
 ip -n "$router" link add wan type veth peer name eth netns "$server"
 for device in lan wan; do ip -n "$router" link set "$device" up; done
 for ns in "$client" "$server"; do ip -n "$ns" link set eth up; done
@@ -53,11 +57,27 @@ ip -n "$client" -6 route add 2001:67c:4e8:f002::a via fd42:1::1
 ip -n "$server" -6 route add fd42:1::/64 via fd42:2::1
 ip netns exec "$router" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 
+# Tailscale's lookup can otherwise take a marked Telegram packet out to WAN.
+ip -n "$router" -4 route add 149.154.167.51/32 via 198.18.0.2 table 52
+ip -n "$router" -6 route add 2001:67c:4e8:f002::a/128 via fd42:2::2 table 52
+for family in -4 -6; do ip -n "$router" "$family" rule add priority 5270 lookup 52; done
+
 mkdir -m 700 "$work/state"
 ip netns exec "$server" python3 "$fixtures" telegram "$work/silent" >"$work/server.log" 2>&1 &
 server_pid=$!
 ip netns exec "$router" python3 "$fixtures" worker >"$work/worker.log" 2>&1 &
 worker_pid=$!
+ip netns exec "$router" python3 "$fixtures" dns >"$work/dns.log" 2>&1 &
+dns_pid=$!
+
+ip netns exec "$router" nft -f - <<'NFT'
+table inet dns_redirect {
+    chain prerouting {
+        type nat hook prerouting priority -80; policy accept;
+        iifname "lan" tcp dport { 53, 853 } redirect to :1053
+    }
+}
+NFT
 
 run_proxy() {
     # shellcheck disable=SC2016 # The inner shell expands its own arguments.
@@ -108,12 +128,32 @@ empty_rules() {
         return 1
     fi
     for family in -4 -6; do
-        if ip -n "$router" "$family" rule show | grep -q 10443 ||
+        if ip -n "$router" "$family" rule show | grep -Eq '^727:|10443' ||
             ip -n "$router" "$family" route show table all | grep -q 10443; then
             return 1
         fi
     done
 }
+
+route_via() {
+    local family="$1" destination="$2" device="$3"
+    shift 3
+    ip -n "$router" "$family" -j route get "$destination" "$@" |
+        python3 -c 'import json, sys; route = json.load(sys.stdin)[0]; assert route["dev"] == sys.argv[1], route' "$device"
+}
+
+# Leave the on-disk journal and policy objects an interrupted 2.8.0 would leave.
+ip netns exec "$router" nft 'create table inet tg_ws_proxy_rs { comment "tg-ws-proxy-rs 1122334455667788"; }'
+for family in -4 -6; do
+    ip -n "$router" "$family" route add local default dev lo table 10443 proto 242
+    ip -n "$router" "$family" rule add priority 10443 fwmark 0x20000000/0x20000000 lookup 10443 protocol 242
+done
+ip netns exec "$router" python3 - "$work/state/transparent-owner.json" <<'PY'
+import json, os, sys
+with open(sys.argv[1], "w") as file:
+    json.dump({"owner": "1122334455667788", "ipv6": True, "claimed": True,
+               "namespace": os.stat("/proc/self/ns/net").st_ino}, file)
+PY
 
 wait_for_tcp() {
     python3 - "$work/state/transparent.json" "${1:-0}" <<'PY'
@@ -132,8 +172,33 @@ PY
 }
 
 start_proxy --cf-worker-domain worker.example --cf-disable-tls --cf-ip 127.0.0.1 \
-    --dc-ip 4:198.18.0.2 --socks-dc 2:203.0.113.42
+    --transparent-mark 0x04000000 --dc-ip 4:198.18.0.2 --socks-dc 2:203.0.113.42
 wait_for_tcp
+
+route_via -4 198.18.0.2 wan mark 0x60000000 ipproto tcp dport 443
+route_via -6 fd42:2::2 wan mark 0x60000000 ipproto tcp dport 443
+route_via -4 149.154.167.51 wan mark 0x04000000 ipproto tcp dport 443
+route_via -4 198.18.0.2 wan from 192.0.2.2 iif lan mark 0x04000000 ipproto tcp
+route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x04000000 ipproto udp
+route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x44000000 ipproto tcp
+route_via -4 149.154.167.51 lo from 192.0.2.2 iif lan mark 0x04000000 ipproto tcp
+route_via -6 2001:67c:4e8:f002::a lo from fd42:1::2 iif lan mark 0x04000000 ipproto tcp
+ip netns exec "$router" python3 - <<'PY'
+import socket
+with socket.socket() as conn:
+    conn.settimeout(3)
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x60000000)
+    conn.connect(("149.154.167.51", 443))
+    conn.sendall(b"\xef\x01test")
+    assert conn.makefile("rb").read(5) == b"\x01orig"
+PY
+ip netns exec "$client" python3 - <<'PY'
+import socket
+for port in (53, 853):
+    with socket.create_connection(("149.154.167.51", port), timeout=3) as conn:
+        assert conn.makefile("rb").read(3) == b"dns", port
+PY
+
 exchange 149.154.167.51 orig
 exchange 2001:67c:4e8:f002::a orig
 ip netns exec "$client" python3 - <<'PY'
@@ -163,7 +228,9 @@ kill -KILL "$proxy_pid"
 for _ in {1..50}; do [[ ! -e "/proc/$proxy_pid" ]] && break; sleep .1; done
 proxy_pid=
 exchange 149.154.167.51 orig
-start_proxy --pinned-upstream tcp
+TG_TRANSPARENT_MARK=0x02000000 start_proxy --pinned-upstream tcp
+route_via -4 149.154.167.51 lo from 192.0.2.2 iif lan mark 0x02000000 ipproto tcp
+route_via -4 149.154.167.51 wan from 192.0.2.2 iif lan mark 0x04000000 ipproto tcp
 exchange 149.154.167.51 orig
 kill -TERM "$proxy_pid"
 for _ in {1..50}; do [[ ! -e "/proc/$proxy_pid" ]] && break; sleep .1; done
@@ -209,14 +276,29 @@ kill -TERM "$mtproto_pid"
 wait "$mtproto_pid" || [[ "$?" -eq 143 ]]
 mtproto_pid=
 
-ip -n "$router" rule add priority 10443 lookup main
+ip -n "$router" rule add priority 727 lookup main
 if (run_proxy --pinned-upstream tcp) >"$work/collision.log" 2>&1; then
     echo "Expected collision to prevent startup" >&2
     exit 1
 fi
 grep -q 'conflicts with an existing' "$work/collision.log"
-ip -n "$router" rule show | grep -q '10443:.*lookup main'
-ip -n "$router" rule del priority 10443 lookup main
+ip -n "$router" rule show | grep -q '727:.*lookup main'
+ip -n "$router" rule del priority 727 lookup main
+empty_rules
+
+ip -n "$router" rule add priority 2000 fwmark 0x01000000/0xff000000 lookup main
+if (run_proxy --pinned-upstream tcp) >"$work/mark-collision.log" 2>&1; then
+    echo "Expected a policy already matching the transparent mark to prevent startup" >&2
+    exit 1
+fi
+grep -q 'Choose another --transparent-mark' "$work/mark-collision.log"
+start_proxy --transparent-mark 0x04000000 --pinned-upstream cfworker "${worker_flags[@]}"
+exchange 149.154.167.51 work || { cat "$work/"*.log >&2; exit 1; }
+kill -TERM "$proxy_pid"
+wait "$proxy_pid"
+proxy_pid=
+ip -n "$router" rule show | grep -q '^2000:.*fwmark 0x1000000/0xff000000'
+ip -n "$router" rule del priority 2000 fwmark 0x01000000/0xff000000 lookup main
 empty_rules
 
 mkdir "$work/commands"
@@ -241,7 +323,7 @@ SH
 chmod +x "$work/commands/nft"
 test_nft="$(command -v nft)"
 if (TEST_NFT="$test_nft" PATH="$work/commands:$PATH" \
-    run_proxy --pinned-upstream tcp) >"$work/rollback.log" 2>&1; then
+    run_proxy --transparent-mark 0x04000000 --pinned-upstream tcp) >"$work/rollback.log" 2>&1; then
     echo "Expected the injected rule apply error" >&2
     exit 1
 fi
@@ -286,5 +368,8 @@ kill -TERM "${racers[winner]}"
 wait "${racers[winner]}"
 racers=()
 empty_rules
+for family in -4 -6; do
+    ip -n "$router" "$family" rule show | grep -q '^5270:.*lookup 52'
+done
 
-printf 'PASS: transparent IPv4/IPv6, mapped endpoints, UDP bypass, TCP health and replay, pins and FakeTLS checks, crash and flush recovery, concurrent startup, collision and rollback\n'
+printf 'PASS: transparent IPv4/IPv6, scoped routes and DNS bypass, 2.8.0 recovery, TCP health and replay, pins and FakeTLS checks, mark changes, crash and flush recovery, concurrent startup, collision and rollback\n'
