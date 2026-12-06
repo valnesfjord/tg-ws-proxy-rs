@@ -21,6 +21,7 @@ config tg-ws-proxy-rs 'main'
 	option outbound_mark ''
 
 	option default_domains '0'
+	option cf_transport 'tls'
 	option cf_priority '0'
 	option cf_balance '0'
 	option fronting_domain ''
