@@ -178,14 +178,17 @@ pick() {
 }
 
 start_service() {
-	local enabled transparent secret log_level log_filter socks_enabled port socks_port capabilities outbound_mark
+	local enabled transparent transparent_port secret log_level log_filter socks_enabled port socks_port capabilities outbound_mark
 
 	config_load "$CONFIG"
 	config_get_bool enabled "$SECTION" enabled 0
 	[ "$enabled" -eq 1 ] || return 0
 
 	config_get_bool transparent "$SECTION" transparent 0
-	if [ "$transparent" -eq 0 ]; then
+	if [ "$transparent" -eq 1 ]; then
+		config_get transparent_port "$SECTION" transparent_port
+	fi
+	if [ "$transparent" -eq 0 ] || [ -n "$transparent_port" ]; then
 		config_get secret "$SECTION" secret
 		if [ -z "$secret" ]; then
 			logger -t "$NAME" "proxy secret is missing; rerun install.sh or set tg-ws-proxy-rs.main.secret"
@@ -218,7 +221,7 @@ start_service() {
 		fi
 	fi
 	if [ "$transparent" -eq 1 ]; then
-		if needs_bind_capability "$port"; then
+		if needs_bind_capability "$port" || { [ -n "$transparent_port" ] && needs_bind_capability "$transparent_port"; }; then
 			capabilities="/etc/capabilities/tg-ws-proxy-rs-transparent-bind.json"
 		else
 			capabilities="/etc/capabilities/tg-ws-proxy-rs-transparent.json"
@@ -248,15 +251,20 @@ start_service() {
 	procd_set_param env "RUST_LOG=$log_filter"
 	append_env port TG_PORT 1443
 	if [ "$transparent" -eq 1 ]; then
-		procd_append_param env TG_TRANSPARENT=true
+		if [ -n "$transparent_port" ]; then
+			procd_append_param env "TG_TRANSPARENT_PORT=$transparent_port"
+		else
+			procd_append_param env TG_TRANSPARENT=true
+		fi
 		procd_append_param env PATH=/usr/sbin:/usr/bin:/sbin:/bin
 		append_list_env transparent_interface TG_TRANSPARENT_INTERFACE
 		append_env transparent_mark TG_TRANSPARENT_MARK
 		append_list_env socks_dc TG_SOCKS_DC
-	else
+	fi
+	if [ "$transparent" -eq 0 ] || [ -n "$transparent_port" ]; then
 		procd_append_param env "TG_SECRET=$secret"
 		append_env host TG_HOST 0.0.0.0
-		if [ "$socks_enabled" -eq 1 ]; then
+		if [ "$transparent" -eq 0 ] && [ "$socks_enabled" -eq 1 ]; then
 			procd_append_param env TG_SOCKS_ENABLED=true
 			append_env socks_host TG_SOCKS_HOST 127.0.0.1
 			append_env socks_port TG_SOCKS_PORT 1080

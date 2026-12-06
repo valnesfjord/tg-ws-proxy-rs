@@ -83,7 +83,7 @@ function statusNode(status) {
 	const color = status.running ? 'green' : 'red';
 	let detail;
 	if (status.running && status.transparent && status.ready)
-		detail = _('Intercepting Telegram TCP on port %s').format(port);
+		detail = _('Intercepting Telegram TCP on port %s').format(uci.get(SERVICE, 'main', 'transparent_port') || port);
 	else if (status.running && status.transparent)
 		detail = status.routes ? _('Transparent interception is unavailable. Restart the service.') : _('Starting transparent listener');
 	else if (status.running && status.pid)
@@ -254,7 +254,7 @@ function printLinksArgs() {
 	const domain = get('listen_faketls_domain', '');
 	if (domain)
 		args.push('--listen-faketls-domain', domain);
-	if (get('socks_enabled', '0') === '1')
+	if (!transparentEnabled() && get('socks_enabled', '0') === '1')
 		args.push('--socks-enabled', '--socks-host', get('socks_host', '127.0.0.1'),
 			'--socks-port', get('socks_port', '1080'));
 	return args;
@@ -379,7 +379,7 @@ return view.extend({
 		const node = document.getElementById('tg_ws_proxy_links');
 		if (!node)
 			return Promise.resolve();
-		if (transparentEnabled())
+		if (transparentEnabled() && !uci.get(SERVICE, 'main', 'transparent_port'))
 			return Promise.resolve();
 		if (!uci.get(SERVICE, 'main', 'secret')) {
 			dom.content(node, E('em', {}, _('No proxy secret is set yet.')));
@@ -477,7 +477,7 @@ return view.extend({
 
 		s = m.section(form.TypedSection);
 		s.render = function() {
-			if (transparentEnabled())
+			if (transparentEnabled() && !uci.get(SERVICE, 'main', 'transparent_port'))
 				return E('div');
 			window.setTimeout(() => self.updateLinks(), 0);
 			return E('div', { class: 'cbi-section' }, [
@@ -500,6 +500,11 @@ return view.extend({
 
 		o = addFlag(s, 'general', 'transparent', _('Transparent Telegram mode'),
 			_('Intercept Telegram TCP on selected LAN devices. Requires nftables, ip-full and kmod-nft-tproxy.'), '0');
+		o = addValue(s, 'general', 'transparent_port', _('Separate interception port'),
+		    _('Set a different port to keep the MTProto listener active. Leave empty for interception only.'), 'port');
+		o.depends('transparent', '1');
+		o.retain = true;
+
 		o = s.taboption('general', form.DynamicList, 'transparent_interface', _('LAN devices'));
 		o.placeholder = 'br-lan';
 		o.depends('transparent', '1');
@@ -520,6 +525,7 @@ return view.extend({
 			'ipaddr', '0.0.0.0', '0.0.0.0');
 		o.rmempty = false;
 		o.depends('transparent', '0');
+		o.depends({ transparent: '1', transparent_port: /.+/ });
 		o.retain = true;
 
 		o = addValue(s, 'general', 'port', _('Listen port'), null,
@@ -558,15 +564,18 @@ return view.extend({
 		o.password = true;
 		o.validate = validateSecrets;
 		o.depends('transparent', '0');
+		o.depends({ transparent: '1', transparent_port: /.+/ });
 		o.retain = true;
 
 		o = addValue(s, 'general', 'link_ip', _('Public link host'),
 			_('Hostname or IP advertised in the generated tg:// proxy link.'), 'host');
 		o.depends('transparent', '0');
+		o.depends({ transparent: '1', transparent_port: /.+/ });
 		o.retain = true;
 		o = addValue(s, 'general', 'listen_faketls_domain', _('Inbound FakeTLS domain'),
 			_('Optional SNI hostname for inbound FakeTLS camouflage.'), 'hostname');
 		o.depends('transparent', '0');
+		o.depends({ transparent: '1', transparent_port: /.+/ });
 		o.retain = true;
 
 		o = s.taboption('routing', form.DynamicList, 'dc_ip', _('Telegram DC overrides'),

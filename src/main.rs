@@ -38,7 +38,7 @@ async fn main() {
     init_logging(&config);
 
     #[cfg(target_os = "linux")]
-    let result = if config.transparent && !config.check {
+    let result = if config.interception_port().is_some() && !config.check {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut interrupt), Ok(mut terminate)) = (
             signal(SignalKind::interrupt()),

@@ -33,10 +33,17 @@ const ROUTE_PROTOCOL: &str = "242";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn validate(config: &Config) -> Result<(), String> {
-    if config.socks_enabled || config.listen_faketls_domain.is_some() || config.check_listener {
+    if config.transparent
+        && (config.socks_enabled || config.listen_faketls_domain.is_some() || config.check_listener)
+    {
         return Err("--transparent is a standalone listener (use --check to probe routes)".into());
     }
-    if config.port == 0 {
+    if let Some(port) = config.transparent_port
+        && (config.port == port || (config.socks_enabled && config.socks_port == port))
+    {
+        return Err("--transparent-port must differ from other listener ports".into());
+    }
+    if config.interception_port() == Some(0) {
         return Err("--transparent requires a nonzero --port".into());
     }
     let mark = config.transparent_mark;
@@ -163,7 +170,13 @@ impl Firewall {
             .collect();
         let destinations = telegram_destinations(config);
         let mark = config.transparent_mark;
-        let rules = ruleset(config.port, mark, &interfaces, &destinations, v6);
+        let rules = ruleset(
+            config.interception_port().expect("interception enabled"),
+            mark,
+            &interfaces,
+            &destinations,
+            v6,
+        );
         check_available(v6, mark).await?;
         let batch = format!("{claim}\n{rules}");
         command("nft", &["--check", "-f", "-"], Some(batch.as_bytes())).await?;

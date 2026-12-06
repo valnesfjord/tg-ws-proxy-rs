@@ -1252,7 +1252,7 @@ impl Route<'_> {
                 CfTier::Proxy,
                 self.dc,
                 self.is_media,
-                self.config.transparent.then_some(domains),
+                self.config.interception_port().is_some().then_some(domains),
             )
             .await
         {

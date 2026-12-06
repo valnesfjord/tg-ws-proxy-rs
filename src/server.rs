@@ -125,7 +125,7 @@ pub async fn run_with_listen(
     on_listen: impl FnOnce(ListenInfo) + Send,
 ) -> Result<(), RunError> {
     install_crypto_provider();
-    if config.transparent {
+    if config.interception_port().is_some() {
         inbound::planned(&config).map_err(RunError::InvalidListenAddress)?;
     }
 
@@ -138,7 +138,7 @@ pub async fn run_with_listen(
         .with_cf_fail_cooldown(Duration::from_secs(config.cf_fail_cooldown))
         .with_fronting(config.fronting_domain.clone());
     #[cfg(target_os = "linux")]
-    let runtime = if config.transparent {
+    let runtime = if config.interception_port().is_some() {
         let mut runtime = runtime;
         runtime.transparent = Some(crate::transparent::Health::new(config.cf_domains.len()));
         config.default_domains |= config.transparent_default_domains();
@@ -159,7 +159,7 @@ pub async fn run_with_listen(
     // A failed fetch serves from the built-in list and, once serving, keeps
     // retrying in the background — see `default_domains::refetch_delays`.
     let mut refetch_onto = None;
-    if config.default_domains && config.transparent && !config.check {
+    if config.default_domains && config.interception_port().is_some() && !config.check {
         // The router can boot before WAN or DNS is ready. Start serving with
         // the embedded list and let the existing refresh task replace it.
         refetch_onto = Some(config.cf_domains.clone());
@@ -230,7 +230,7 @@ pub async fn run_with_listen(
     // process serves on.
     if config.check && !config.check_listener {
         #[cfg(target_os = "linux")]
-        if config.transparent {
+        if config.interception_port().is_some() {
             return tokio::select! {
                 _ = &mut shutdown => Ok(()),
                 ok = crate::transparent::check(&config, &runtime) => if ok { Ok(()) } else { Err(RunError::CheckFailed) },
@@ -257,7 +257,9 @@ pub async fn run_with_listen(
     for plan in inbound::planned(&config).map_err(RunError::InvalidListenAddress)? {
         let addr = plan.addr;
         #[cfg(target_os = "linux")]
-        if config.transparent
+        let interception = config.interception_port() == Some(addr.port());
+        #[cfg(target_os = "linux")]
+        if interception
             && addr.is_ipv6()
             && std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6")
                 .is_ok_and(|value| value.trim() == "1")
@@ -269,7 +271,7 @@ pub async fn run_with_listen(
             Ok(listener) => listeners.push(listener),
             #[cfg(target_os = "linux")]
             Err(error)
-                if config.transparent
+                if interception
                     && addr.is_ipv6()
                     && matches!(
                         error.raw_os_error(),
@@ -285,13 +287,15 @@ pub async fn run_with_listen(
     let bound_addr = listeners[0].addr();
     let mtproto_links = listeners[0].links(&config);
     #[cfg(target_os = "linux")]
-    let transparent = if config.transparent {
+    let transparent = if config.interception_port().is_some() {
         let pick = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
             .map_err(|source| RunError::Bind {
                 addr: bound_addr,
                 source,
             })?;
-        let ipv6 = listeners.iter().any(|listener| listener.addr().is_ipv6());
+        let ipv6 = listeners.iter().any(|listener| {
+            listener.addr().is_ipv6() && Some(listener.addr().port()) == config.interception_port()
+        });
         let firewall = crate::transparent::Firewall::install(&config, ipv6)
             .await
             .map_err(|source| RunError::Bind {
@@ -361,7 +365,7 @@ pub async fn run_with_listen(
     if !config.transparent {
         info!("  Secret:        {}", config.primary_secret());
     }
-    if config.transparent {
+    if config.interception_port().is_some() {
         info!(
             "  Inbound mode:   transparent TCP on {}",
             config.transparent_interface.join(", ")
