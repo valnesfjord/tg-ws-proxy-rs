@@ -132,6 +132,15 @@ pub(crate) enum Reject {
     /// The writer is held too: dropping a write half sends FIN, the very
     /// signal draining withholds.
     Drain(ClientReader, ClientWriter),
+    /// A FakeTLS hello that is not ours: relay the connection, starting with
+    /// `sent`, to the real site at `domain`, as an ordinary web server there
+    /// would answer.  Runs outside the handshake timeout.
+    Mask {
+        reader: OwnedReadHalf,
+        writer: OwnedWriteHalf,
+        sent: Vec<u8>,
+        domain: String,
+    },
 }
 
 /// One listener protocol.
@@ -190,10 +199,19 @@ pub(crate) async fn serve<I: Inbound>(
     // temporary of this statement instead of part of the session's state.
     let rest = match tokio::time::timeout(timeout, inbound.handshake(stream, peer, &config)).await {
         Ok(Ok(session)) => Either::Left(proxy::serve_session(peer, session, config, pool, runtime)),
-        Ok(Err(Reject::Drain(reader, writer))) => Either::Right(async move {
+        Ok(Err(Reject::Drain(reader, writer))) => Either::Right(Either::Left(async move {
             let _writer = writer;
             reader.drain(idle_timeout).await;
-        }),
+        })),
+        Ok(Err(Reject::Mask {
+            reader,
+            writer,
+            sent,
+            domain,
+        })) => Either::Right(Either::Right(async move {
+            let outbound = runtime.outbound();
+            crate::faketls::faketls_mask(outbound, &domain, 443, &sent, reader, writer).await;
+        })),
         Ok(Err(Reject::Close)) => return,
         Err(_) => {
             debug!("[{}] {} handshake timeout", peer, I::NAME);

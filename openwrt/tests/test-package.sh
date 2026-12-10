@@ -26,6 +26,12 @@ if grep -Fq '+tg-ws-proxy' "$makefile"; then fail 'architecture-independent LuCI
 grep -Fq 'PKG_NAME:=luci-app-tg-ws-proxy-rs' "$makefile" || fail 'LuCI package is not named luci-app-tg-ws-proxy-rs'
 grep -Fq 'USERID:=tg-ws-proxy-rs:tg-ws-proxy-rs' "$makefile" || fail 'dedicated service user/group is missing'
 grep -Fq '+procd-ujail' "$makefile" || fail 'privileged-port helper is not a package dependency'
+keep="$ROOT/openwrt/luci-app/root/lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs"
+for kept in /usr/bin/tg-ws-proxy-rs /etc/init.d/tg-ws-proxy-rs '/etc/rc.d/*tg-ws-proxy-rs'; do
+    grep -Fxq -- "$kept" "$keep" || fail "sysupgrade does not keep $kept"
+done
+# shellcheck disable=SC2016 # $(1) is make syntax in the Makefile, not a shell expansion.
+grep -Fq './root/lib/* $(1)/lib/' "$makefile" || fail 'keep.d list is not installed'
 python3 - "$ROOT/openwrt/luci-app/root/etc/capabilities/tg-ws-proxy-rs.json" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as source:

@@ -18,9 +18,10 @@ use super::{
 use crate::config::Config;
 use crate::crypto::{build_client_ciphers, parse_handshake};
 use crate::faketls::{
-    TLS_MAX_RECORD_PAYLOAD, TLS_READ_HEADROOM, TLS_RECORD_APPLICATION_DATA,
+    FakeTlsClientHello, TLS_MAX_RECORD_PAYLOAD, TLS_READ_HEADROOM, TLS_RECORD_APPLICATION_DATA,
     TLS_RECORD_CHANGE_CIPHER_SPEC, TLS_RECORD_HANDSHAKE, build_faketls_server_hello,
-    parse_faketls_client_hello, read_tls_record_bytes,
+    faketls_random_first_seen, faketls_timestamp_fresh, parse_faketls_client_hello,
+    read_tls_record_bytes,
 };
 
 pub(crate) struct MtProto;
@@ -40,9 +41,20 @@ impl Inbound for MtProto {
         let (mut reader, mut writer) = stream.into_split();
 
         let (init, pending) =
-            read_inbound_handshake(label, &mut reader, &mut writer, secrets, faketls_domain)
+            match read_inbound_handshake(label, &mut reader, &mut writer, secrets, faketls_domain)
                 .await
-                .ok_or(Reject::Close)?;
+            {
+                Ok(handshake) => handshake,
+                Err(NotOurs::Mask(sent)) => {
+                    return Err(Reject::Mask {
+                        reader,
+                        writer,
+                        sent,
+                        domain: faketls_domain.unwrap_or_default().to_string(),
+                    });
+                }
+                Err(NotOurs::Close) => return Err(Reject::Close),
+            };
         let faketls = faketls_domain.is_some();
         let reader = ClientReader::new(reader, faketls.then_some(pending));
         let writer = ClientWriter::new(writer, faketls);
@@ -95,23 +107,32 @@ impl Inbound for MtProto {
     }
 }
 
+/// Why a client handshake did not produce a session.
+enum NotOurs {
+    /// Close the connection.
+    Close,
+    /// A TLS hello that is not a fresh one signed with our secret: hand it,
+    /// with these bytes already read, to the real FakeTLS site.
+    Mask(Vec<u8>),
+}
+
 async fn read_inbound_handshake(
     label: SocketAddr,
     reader: &mut TcpReader,
     writer: &mut TcpWriter,
     secrets: &[Vec<u8>],
     faketls_domain: Option<&str>,
-) -> Option<([u8; 64], PendingData)> {
+) -> Result<([u8; 64], PendingData), NotOurs> {
     if let Some(domain) = faketls_domain {
         return accept_inbound_faketls(label, reader, writer, secrets, domain).await;
     }
 
     let mut handshake_buf = [0u8; 64];
     match reader.read_exact(&mut handshake_buf).await {
-        Ok(_) => Some((handshake_buf, PendingData::default())),
+        Ok(_) => Ok((handshake_buf, PendingData::default())),
         Err(e) => {
             debug!("[{}] read handshake: {}", label, e);
-            None
+            Err(NotOurs::Close)
         }
     }
 }
@@ -122,31 +143,67 @@ async fn accept_inbound_faketls(
     writer: &mut TcpWriter,
     secrets: &[Vec<u8>],
     expected_domain: &str,
-) -> Option<([u8; 64], PendingData)> {
-    let record = read_tls_record_bytes(reader, TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM)
+) -> Result<([u8; 64], PendingData), NotOurs> {
+    let Some(record) = read_tls_record_bytes(reader, TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM)
         .await
-        .ok()??;
-    if record[0] != TLS_RECORD_HANDSHAKE || record[1..3] != [0x03, 0x01] {
-        debug!("[{}] bad FakeTLS ClientHello record", label);
-        return None;
+        .ok()
+        .flatten()
+    else {
+        return Err(NotOurs::Close);
+    };
+    if record[0] != TLS_RECORD_HANDSHAKE {
+        debug!("[{}] FakeTLS listener got a non-TLS first record", label);
+        return Err(NotOurs::Close);
     }
 
     let Some((hello, matched_secret)) = secrets.iter().find_map(|secret| {
         parse_faketls_client_hello(&record, secret).map(|hello| (hello, secret))
     }) else {
-        debug!("[{}] bad FakeTLS ClientHello digest", label);
-        return None;
+        debug!(
+            "[{}] FakeTLS hello not signed with a secret: masking",
+            label
+        );
+        return Err(NotOurs::Mask(record));
     };
 
     if hello.hostname.as_deref() != Some(expected_domain) {
         debug!(
-            "[{}] FakeTLS SNI mismatch: got {:?}, expected {}",
+            "[{}] FakeTLS SNI mismatch: got {:?}, expected {}: masking",
             label, hello.hostname, expected_domain
         );
-        return None;
+        return Err(NotOurs::Mask(record));
     }
 
-    let server_hello = build_faketls_server_hello(matched_secret, &hello);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    if !faketls_timestamp_fresh(hello.timestamp, now) {
+        debug!(
+            "[{}] FakeTLS hello signed {}s away from now: masking",
+            label,
+            now.abs_diff(u64::from(hello.timestamp))
+        );
+        return Err(NotOurs::Mask(record));
+    }
+
+    if !faketls_random_first_seen(hello.random) {
+        debug!("[{}] FakeTLS hello replayed: masking", label);
+        return Err(NotOurs::Mask(record));
+    }
+
+    finish_inbound_faketls(label, reader, writer, matched_secret, &hello)
+        .await
+        .ok_or(NotOurs::Close)
+}
+
+async fn finish_inbound_faketls(
+    label: SocketAddr,
+    reader: &mut TcpReader,
+    writer: &mut TcpWriter,
+    matched_secret: &[u8],
+    hello: &FakeTlsClientHello,
+) -> Option<([u8; 64], PendingData)> {
+    let server_hello = build_faketls_server_hello(matched_secret, hello);
     if let Err(e) = writer.write_all(&server_hello).await {
         debug!("[{}] write FakeTLS ServerHello: {}", label, e);
         return None;
