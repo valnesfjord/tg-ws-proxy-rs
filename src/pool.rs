@@ -49,6 +49,8 @@ const CF_POOL_MAX: usize = 1;
 /// `--pool-size` fan out into an equally large TCP/TLS handshake burst.
 const POOL_CONNECT_CONCURRENCY: usize = 2;
 const WARMUP_BUCKET_CONCURRENCY: usize = 2;
+/// How long after its connections expire a warm bucket is renewed.
+const RENEW_AFTER_EXPIRY: Duration = Duration::from_secs(1);
 
 /// Which Cloudflare tier a pooled connection belongs to.  Pooled separately
 /// because the two are not interchangeable at the far end: a Worker is a raw
@@ -139,6 +141,8 @@ pub struct WsPool {
     refill_task_spawns: AtomicUsize,
     #[cfg(test)]
     cf_refill_task_spawns: AtomicUsize,
+    #[cfg(test)]
+    renewal_spawns: AtomicUsize,
 }
 
 /// RAII guard that removes a bucket key from a `refilling` set when dropped,
@@ -176,6 +180,8 @@ impl WsPool {
             refill_task_spawns: AtomicUsize::new(0),
             #[cfg(test)]
             cf_refill_task_spawns: AtomicUsize::new(0),
+            #[cfg(test)]
+            renewal_spawns: AtomicUsize::new(0),
         }
     }
 
@@ -356,7 +362,7 @@ impl WsPool {
     }
 
     /// Warm up the pool for all configured DCs on startup.
-    pub async fn warmup(&self, config: &Config) {
+    pub async fn warmup(self: &Arc<Self>, config: &Config) {
         let dc_redirects = self.runtime.direct_dc_redirects(config);
         let skip_tls = config.skip_tls_verify;
         let pool_size = self.pool_size;
@@ -382,11 +388,14 @@ impl WsPool {
                 let connections = self
                     .connect_batch(&ip, dc, is_media, skip_tls, pool_size)
                     .await;
-                (dc, is_media, connections)
+                (dc, ip, is_media, connections)
             })
             .buffer_unordered(WARMUP_BUCKET_CONCURRENCY);
 
-        while let Some((dc, is_media, new_conns)) = batches.next().await {
+        while let Some((dc, ip, is_media, new_conns)) = batches.next().await {
+            if !new_conns.is_empty() {
+                self.schedule_renewal(dc, is_media, &ip, skip_tls);
+            }
             let mut lock = self.idle.lock().await;
             let bucket = lock.entry((dc, is_media)).or_default();
 
@@ -416,8 +425,35 @@ impl WsPool {
         #[cfg(test)]
         self.refill_task_spawns.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            pool.refill_reserved(dc, is_media, target_ip, skip_tls)
+            Arc::clone(&pool)
+                .refill_reserved(dc, is_media, target_ip, skip_tls)
                 .await;
+        });
+    }
+
+    /// Come back just after the connections opened now reach `max_age` and
+    /// replace them, so a bucket stays warm while the proxy runs instead of
+    /// going cold one idle minute after the last hit.  Without it the first
+    /// client after a quiet spell pays the whole TLS + WebSocket handshake,
+    /// which on a filtered network can take seconds.
+    fn schedule_renewal(
+        self: &Arc<Self>,
+        dc: u32,
+        is_media: bool,
+        target_ip: &str,
+        skip_tls: bool,
+    ) {
+        if self.pool_size == 0 {
+            return;
+        }
+        let pool = Arc::clone(self);
+        let target_ip = target_ip.to_string();
+        let delay = self.max_age + RENEW_AFTER_EXPIRY;
+        #[cfg(test)]
+        self.renewal_spawns.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            pool.schedule_refill(dc, is_media, &target_ip, skip_tls);
         });
     }
 
@@ -429,7 +465,13 @@ impl WsPool {
         self.cf_refilling.lock().unwrap().insert(key)
     }
 
-    async fn refill_reserved(&self, dc: u32, is_media: bool, target_ip: String, skip_tls: bool) {
+    async fn refill_reserved(
+        self: Arc<Self>,
+        dc: u32,
+        is_media: bool,
+        target_ip: String,
+        skip_tls: bool,
+    ) {
         // The guard removes the key from `refilling` when it goes out of scope,
         // covering all exit paths (normal return, early return, or panic).
         let _guard = RefillGuard {
@@ -438,8 +480,15 @@ impl WsPool {
         };
 
         let needed = {
-            let lock = self.idle.lock().await;
+            let mut lock = self.idle.lock().await;
 
+            // Expired entries would only be dropped by the next `get`; drop
+            // them now so they do not count as ready.
+            let now = Instant::now();
+            let max_age = self.max_age;
+            if let Some(bucket) = lock.get_mut(&(dc, is_media)) {
+                bucket.retain(|entry| now.saturating_duration_since(entry.created) <= max_age);
+            }
             let current = lock.get(&(dc, is_media)).map_or(0, |b| b.len());
             if current >= self.pool_size {
                 return;
@@ -472,6 +521,8 @@ impl WsPool {
                 media_tag(is_media),
                 lock.get(&(dc, is_media)).map_or(0, |b| b.len())
             );
+            drop(lock);
+            self.schedule_renewal(dc, is_media, &target_ip, skip_tls);
         }
     }
 

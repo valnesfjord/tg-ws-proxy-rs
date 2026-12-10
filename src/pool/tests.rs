@@ -36,6 +36,27 @@ async fn a_direct_miss_burst_spawns_one_refill_task() {
 }
 
 #[tokio::test]
+async fn a_warm_bucket_is_refilled_once_its_connections_expire() {
+    let pool = Arc::new(WsPool::new(4, Duration::from_millis(50)));
+
+    pool.schedule_renewal(2, false, "203.0.113.10", false);
+    assert_eq!(pool.renewal_spawns.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.refill_task_spawns.load(Ordering::Relaxed), 0);
+
+    // max_age (50 ms) + RENEW_AFTER_EXPIRY (1 s), with a margin.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert_eq!(pool.refill_task_spawns.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_pool_of_size_zero_is_never_renewed() {
+    let pool = Arc::new(WsPool::new(0, Duration::from_millis(50)));
+
+    pool.schedule_renewal(2, false, "203.0.113.10", false);
+    assert_eq!(pool.renewal_spawns.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn a_cloudflare_prefetch_burst_spawns_one_refill_task() {
     let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
 
