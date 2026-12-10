@@ -15,10 +15,15 @@
 //!    (`\x17\x03\x03` + 2-byte big-endian length + payload).  Inside these
 //!    records, the standard MTProto obfuscation (AES-CTR) is used.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tracing::debug;
 
 // ─── TLS protocol constants ─────────────────────────────────────────────────
 
@@ -65,6 +70,9 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone, Debug)]
 pub struct FakeTlsClientHello {
     pub random: [u8; TLS_DIGEST_LEN],
+    /// Unix time the client signed the hello at (the last four bytes of the
+    /// digest XOR, little-endian).
+    pub timestamp: u32,
     pub session_id: Vec<u8>,
     pub cipher_suite: [u8; 2],
     pub hostname: Option<String>,
@@ -258,6 +266,7 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
     if xored[..28].iter().any(|&b| b != 0) {
         return None;
     }
+    let timestamp = u32::from_le_bytes([xored[28], xored[29], xored[30], xored[31]]);
 
     let body = &handshake[4..];
     if body.len() < 2 + 32 + 1 {
@@ -294,6 +303,7 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
 
     Some(FakeTlsClientHello {
         random: client_random,
+        timestamp,
         session_id,
         cipher_suite,
         hostname,
@@ -586,3 +596,125 @@ pub async fn read_tls_appdata(
         }
     }
 }
+
+// ─── Inbound checks beyond the digest ───────────────────────────────────────
+
+/// Largest difference, in seconds, between a hello's signing time and ours.
+/// The same window as the official MTProxy: a client whose clock is off by
+/// more cannot connect, and a recorded hello stops working within minutes.
+pub const FAKETLS_TIME_TOLERANCE_SECS: u64 = 120;
+
+/// How long an accepted client random is remembered: past this, a replayed
+/// hello already fails the time window.
+const REPLAY_WINDOW: Duration = Duration::from_secs(2 * FAKETLS_TIME_TOLERANCE_SECS + 1);
+
+/// Upper bound on remembered randoms, so a flood cannot grow memory without
+/// limit; the oldest are forgotten first.
+const REPLAY_CACHE_SIZE: usize = 65_536;
+
+/// Whether a hello signed at `timestamp` is fresh at Unix time `now`.
+pub fn faketls_timestamp_fresh(timestamp: u32, now: u64) -> bool {
+    now.abs_diff(u64::from(timestamp)) <= FAKETLS_TIME_TOLERANCE_SECS
+}
+
+/// Client randoms of accepted hellos. A second hello with the same random is
+/// a replay: an observer re-sending a recorded hello to learn whether this
+/// is a proxy.
+pub struct ReplayCache {
+    seen: HashMap<[u8; TLS_DIGEST_LEN], Instant>,
+    order: VecDeque<([u8; TLS_DIGEST_LEN], Instant)>,
+    capacity: usize,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::with_capacity(REPLAY_CACHE_SIZE)
+    }
+}
+
+impl ReplayCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Records `random` and returns true the first time it is seen within
+    /// the window; false for a repeat.
+    pub fn first_seen(&mut self, random: [u8; TLS_DIGEST_LEN], now: Instant) -> bool {
+        while let Some(&(key, expires)) = self.order.front() {
+            if expires > now {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&key) == Some(&expires) {
+                self.seen.remove(&key);
+            }
+        }
+        if self.seen.contains_key(&random) {
+            return false;
+        }
+        while self.seen.len() >= self.capacity {
+            let Some((key, expires)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&key) == Some(&expires) {
+                self.seen.remove(&key);
+            }
+        }
+        let expires = now + REPLAY_WINDOW;
+        self.seen.insert(random, expires);
+        self.order.push_back((random, expires));
+        true
+    }
+}
+
+static REPLAYS: LazyLock<StdMutex<ReplayCache>> = LazyLock::new(Default::default);
+
+/// [`ReplayCache::first_seen`] on the process-wide cache.
+pub fn faketls_random_first_seen(random: [u8; TLS_DIGEST_LEN]) -> bool {
+    REPLAYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .first_seen(random, Instant::now())
+}
+
+/// Hand a connection that is not ours to the real site behind the FakeTLS
+/// domain, replaying what the client already sent, so a prober sees that
+/// site's answer instead of a proxy that hangs up.
+pub async fn faketls_mask<R, W>(
+    outbound: &crate::outbound::OutboundConnector,
+    domain: &str,
+    port: u16,
+    sent: &[u8],
+    mut reader: R,
+    mut writer: W,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let upstream = match outbound.connect(domain, port, MASK_CONNECT_TIMEOUT).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!("FakeTLS masking site {domain} unreachable: {error}");
+            return;
+        }
+    };
+    let (mut up_reader, mut up_writer) = upstream.into_split();
+    if up_writer.write_all(sent).await.is_err() {
+        return;
+    }
+    let to_site = async {
+        let _ = tokio::io::copy(&mut reader, &mut up_writer).await;
+        let _ = up_writer.shutdown().await;
+    };
+    let to_client = async {
+        let _ = tokio::io::copy(&mut up_reader, &mut writer).await;
+        let _ = writer.shutdown().await;
+    };
+    tokio::join!(to_site, to_client);
+}
+
+const MASK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
