@@ -1,0 +1,13 @@
+# Kept by sysupgrade, so the proxy comes back after a firmware upgrade
+# without reinstalling. The release binary belongs to no package, and a plain
+# sysupgrade drops packages that are not in the new image. Settings in
+# /etc/config/tg-ws-proxy-rs are kept as a conffile already.
+/usr/bin/tg-ws-proxy-rs
+/etc/init.d/tg-ws-proxy-rs
+/etc/rc.d/*tg-ws-proxy-rs
+/etc/capabilities/tg-ws-proxy-rs*.json
+/usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json
+/usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json
+/usr/share/ucitrack/luci-app-tg-ws-proxy-rs.json
+/www/luci-static/resources/view/tg-ws-proxy-rs/
+/lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs
