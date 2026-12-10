@@ -1,8 +1,8 @@
 use tg_ws_proxy_rs::faketls::{
-    TLS_DIGEST_LEN, TLS_MAX_RECORD_PAYLOAD, TLS_RECORD_APPLICATION_DATA,
+    ReplayCache, TLS_DIGEST_LEN, TLS_MAX_RECORD_PAYLOAD, TLS_RECORD_APPLICATION_DATA,
     TLS_RECORD_CHANGE_CIPHER_SPEC, TLS_RECORD_HANDSHAKE, build_faketls_client_hello,
-    build_faketls_server_hello, drain_faketls_server_hello, parse_faketls_client_hello,
-    read_tls_appdata, sign_faketls_client_hello, write_tls_appdata,
+    build_faketls_server_hello, drain_faketls_server_hello, faketls_mask, faketls_timestamp_fresh,
+    parse_faketls_client_hello, read_tls_appdata, sign_faketls_client_hello, write_tls_appdata,
 };
 
 const TLS_SERVER_RANDOM_OFFSET_IN_PACKET: usize = 11;
@@ -251,4 +251,87 @@ async fn server_handshake_drain_fails_on_a_truncated_stream() {
     let mut reader: &[u8] = &[TLS_RECORD_HANDSHAKE, 0x03, 0x03, 0x00];
 
     assert!(!drain_faketls_server_hello(&mut reader).await);
+}
+
+#[test]
+fn faketls_hello_carries_its_signing_time() {
+    let secret = [7u8; 16];
+    let mut hello = build_faketls_client_hello("example.com");
+    sign_faketls_client_hello(&mut hello, &secret);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let parsed = parse_faketls_client_hello(&hello, &secret).unwrap();
+    assert!(now.abs_diff(u64::from(parsed.timestamp)) <= 2);
+}
+
+#[test]
+fn faketls_time_window_is_two_minutes_each_way() {
+    let now = 1_800_000_000u64;
+    let at = |offset: i64| (now as i64 + offset) as u32;
+    assert!(faketls_timestamp_fresh(at(0), now));
+    assert!(faketls_timestamp_fresh(at(-120), now));
+    assert!(faketls_timestamp_fresh(at(120), now));
+    assert!(!faketls_timestamp_fresh(at(-121), now));
+    assert!(!faketls_timestamp_fresh(at(121), now));
+    assert!(!faketls_timestamp_fresh(0, now));
+}
+
+#[test]
+fn replay_cache_rejects_a_repeat_until_the_window_passes() {
+    let mut cache = ReplayCache::default();
+    let start = std::time::Instant::now();
+    let random = [1u8; 32];
+    assert!(cache.first_seen(random, start));
+    assert!(!cache.first_seen(random, start + std::time::Duration::from_secs(60)));
+    assert!(cache.first_seen([2u8; 32], start));
+    // 2 * 120 s + 1 s later the first entry has expired.
+    assert!(cache.first_seen(random, start + std::time::Duration::from_secs(242)));
+}
+
+#[test]
+fn replay_cache_forgets_the_oldest_when_full() {
+    let mut cache = ReplayCache::with_capacity(2);
+    let now = std::time::Instant::now();
+    assert!(cache.first_seen([1u8; 32], now));
+    assert!(cache.first_seen([2u8; 32], now));
+    assert!(cache.first_seen([3u8; 32], now));
+    // [1; 32] was pushed out to make room, [3; 32] is remembered.
+    assert!(cache.first_seen([1u8; 32], now));
+    assert!(!cache.first_seen([3u8; 32], now));
+}
+
+#[tokio::test]
+async fn masking_relays_the_hello_and_the_rest_to_the_site() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_port = site.local_addr().unwrap().port();
+    let site_task = tokio::spawn(async move {
+        let (mut conn, _) = site.accept().await.unwrap();
+        let mut got = [0u8; 10];
+        conn.read_exact(&mut got).await.unwrap();
+        conn.write_all(b"site answer").await.unwrap();
+        got
+    });
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let (conn, _) = front.accept().await.unwrap();
+        let (reader, writer) = conn.into_split();
+        let outbound = tg_ws_proxy_rs::outbound::OutboundConnector::direct();
+        faketls_mask(&outbound, "127.0.0.1", site_port, b"hello", reader, writer).await;
+    });
+
+    let mut client = TcpStream::connect(front_addr).await.unwrap();
+    client.write_all(b" rest").await.unwrap();
+    let mut answer = [0u8; 11];
+    client.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"site answer");
+    assert_eq!(&site_task.await.unwrap(), b"hello rest");
+    drop(client);
+    proxy_task.await.unwrap();
 }

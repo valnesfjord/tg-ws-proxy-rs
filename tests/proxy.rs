@@ -1004,7 +1004,7 @@ async fn inbound_faketls_tolerates_a_slightly_oversized_record() {
 }
 
 #[tokio::test]
-async fn inbound_faketls_rejects_a_client_hello_for_another_hostname() {
+async fn inbound_faketls_masks_a_client_hello_for_another_hostname() {
     let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
@@ -1021,11 +1021,15 @@ async fn inbound_faketls_rejects_a_client_hello_for_another_hostname() {
 
     await_proxy_handler(handler).await;
 
+    // The only outbound connection is to the configured FakeTLS site, so a
+    // prober sees that site rather than a proxy, and never reaches Telegram.
+    let request = tokio::time::timeout(Duration::from_secs(5), proxy_task)
+        .await
+        .expect("a mismatched hello is relayed to the FakeTLS site")
+        .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), proxy_task)
-            .await
-            .is_err(),
-        "an SNI mismatch must not trigger an outbound connection"
+        request.starts_with("CONNECT example.com:443 "),
+        "unexpected outbound request: {request}"
     );
 }
 
