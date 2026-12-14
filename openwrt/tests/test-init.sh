@@ -79,7 +79,7 @@ logger() { EVENTS+=("logger:$*"); }
 source "$INIT"
 
 # An upgraded BusyBox can take over /sbin/ip while ip-full is still installed.
-# shellcheck disable=SC2218,SC2329 # The sourced prepare_transparent calls these stubs before we replace it.
+# shellcheck disable=SC2218,SC2317,SC2329 # The sourced prepare_transparent calls these stubs before we replace it.
 (
     [[ "$IP_FULL" == /usr/libexec/ip-full ]]
     tmp="$(mktemp -d)"
