@@ -16,7 +16,7 @@
 //!    records, the standard MTProto obfuscation (AES-CTR) is used.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
@@ -70,9 +70,6 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone, Debug)]
 pub struct FakeTlsClientHello {
     pub random: [u8; TLS_DIGEST_LEN],
-    /// Unix time the client signed the hello at (the last four bytes of the
-    /// digest XOR, little-endian).
-    pub timestamp: u32,
     pub session_id: Vec<u8>,
     pub cipher_suite: [u8; 2],
     pub hostname: Option<String>,
@@ -228,6 +225,15 @@ pub fn sign_faketls_client_hello(record: &mut [u8], secret: &[u8]) {
 // ─── Inbound ClientHello validation / ServerHello construction ─────────────
 
 pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTlsClientHello> {
+    parse_faketls_client_hello_signed(record, secret).map(|(hello, _)| hello)
+}
+
+/// [`parse_faketls_client_hello`], plus the Unix time the client signed the
+/// hello at (the last four bytes of the digest XOR, little-endian).
+pub fn parse_faketls_client_hello_signed(
+    record: &[u8],
+    secret: &[u8],
+) -> Option<(FakeTlsClientHello, u32)> {
     if record.len() < 5 + 4 + TLS_CLIENT_RANDOM_OFFSET_IN_HANDSHAKE + TLS_DIGEST_LEN {
         return None;
     }
@@ -301,13 +307,15 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
 
     let hostname = parse_sni_extension(&body[p..p + extensions_len]);
 
-    Some(FakeTlsClientHello {
-        random: client_random,
+    Some((
+        FakeTlsClientHello {
+            random: client_random,
+            session_id,
+            cipher_suite,
+            hostname,
+        },
         timestamp,
-        session_id,
-        cipher_suite,
-        hostname,
-    })
+    ))
 }
 
 /// Telegram clients list a GREASE value (RFC 8701, `0x?A?A`) first, and a real
@@ -608,9 +616,10 @@ pub const FAKETLS_TIME_TOLERANCE_SECS: u64 = 120;
 /// hello already fails the time window.
 const REPLAY_WINDOW: Duration = Duration::from_secs(2 * FAKETLS_TIME_TOLERANCE_SECS + 1);
 
-/// Upper bound on remembered randoms, so a flood cannot grow memory without
-/// limit; the oldest are forgotten first.
-const REPLAY_CACHE_SIZE: usize = 65_536;
+/// Default bound on remembered randoms (`--faketls-replay-cache-size`), so a
+/// flood cannot grow memory without limit; the oldest are forgotten first,
+/// before their 241 s are up.
+pub const DEFAULT_REPLAY_CACHE_SIZE: usize = 4096;
 
 /// Whether a hello signed at `timestamp` is fresh at Unix time `now`.
 pub fn faketls_timestamp_fresh(timestamp: u32, now: u64) -> bool {
@@ -628,7 +637,7 @@ pub struct ReplayCache {
 
 impl Default for ReplayCache {
     fn default() -> Self {
-        Self::with_capacity(REPLAY_CACHE_SIZE)
+        Self::with_capacity(DEFAULT_REPLAY_CACHE_SIZE)
     }
 }
 
@@ -653,6 +662,11 @@ impl ReplayCache {
                 self.seen.remove(&key);
             }
         }
+        if self.seen.is_empty() && self.seen.capacity() > 0 {
+            // Everything expired: give the memory of the last burst back.
+            self.seen = HashMap::new();
+            self.order = VecDeque::new();
+        }
         if self.seen.contains_key(&random) {
             return false;
         }
@@ -671,11 +685,13 @@ impl ReplayCache {
     }
 }
 
-static REPLAYS: LazyLock<StdMutex<ReplayCache>> = LazyLock::new(Default::default);
+static REPLAYS: OnceLock<StdMutex<ReplayCache>> = OnceLock::new();
 
-/// [`ReplayCache::first_seen`] on the process-wide cache.
-pub fn faketls_random_first_seen(random: [u8; TLS_DIGEST_LEN]) -> bool {
+/// [`ReplayCache::first_seen`] on the process-wide cache, which holds at most
+/// `capacity` entries (the value from the first call).
+pub fn faketls_random_first_seen(random: [u8; TLS_DIGEST_LEN], capacity: usize) -> bool {
     REPLAYS
+        .get_or_init(|| StdMutex::new(ReplayCache::with_capacity(capacity)))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .first_seen(random, Instant::now())

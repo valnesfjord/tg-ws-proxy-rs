@@ -2,7 +2,8 @@ use tg_ws_proxy_rs::faketls::{
     ReplayCache, TLS_DIGEST_LEN, TLS_MAX_RECORD_PAYLOAD, TLS_RECORD_APPLICATION_DATA,
     TLS_RECORD_CHANGE_CIPHER_SPEC, TLS_RECORD_HANDSHAKE, build_faketls_client_hello,
     build_faketls_server_hello, drain_faketls_server_hello, faketls_mask, faketls_timestamp_fresh,
-    parse_faketls_client_hello, read_tls_appdata, sign_faketls_client_hello, write_tls_appdata,
+    parse_faketls_client_hello, parse_faketls_client_hello_signed, read_tls_appdata,
+    sign_faketls_client_hello, write_tls_appdata,
 };
 
 const TLS_SERVER_RANDOM_OFFSET_IN_PACKET: usize = 11;
@@ -262,8 +263,8 @@ fn faketls_hello_carries_its_signing_time() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let parsed = parse_faketls_client_hello(&hello, &secret).unwrap();
-    assert!(now.abs_diff(u64::from(parsed.timestamp)) <= 2);
+    let (_, timestamp) = parse_faketls_client_hello_signed(&hello, &secret).unwrap();
+    assert!(now.abs_diff(u64::from(timestamp)) <= 2);
 }
 
 #[test]

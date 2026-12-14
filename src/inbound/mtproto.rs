@@ -20,7 +20,7 @@ use crate::crypto::{build_client_ciphers, parse_handshake};
 use crate::faketls::{
     FakeTlsClientHello, TLS_MAX_RECORD_PAYLOAD, TLS_READ_HEADROOM, TLS_RECORD_APPLICATION_DATA,
     TLS_RECORD_CHANGE_CIPHER_SPEC, TLS_RECORD_HANDSHAKE, build_faketls_server_hello,
-    faketls_random_first_seen, faketls_timestamp_fresh, parse_faketls_client_hello,
+    faketls_random_first_seen, faketls_timestamp_fresh, parse_faketls_client_hello_signed,
     read_tls_record_bytes,
 };
 
@@ -40,21 +40,27 @@ impl Inbound for MtProto {
         let faketls_domain = config.normalized_listen_faketls_domain();
         let (mut reader, mut writer) = stream.into_split();
 
-        let (init, pending) =
-            match read_inbound_handshake(label, &mut reader, &mut writer, secrets, faketls_domain)
-                .await
-            {
-                Ok(handshake) => handshake,
-                Err(NotOurs::Mask(sent)) => {
-                    return Err(Reject::Mask {
-                        reader,
-                        writer,
-                        sent,
-                        domain: faketls_domain.unwrap_or_default().to_string(),
-                    });
-                }
-                Err(NotOurs::Close) => return Err(Reject::Close),
-            };
+        let (init, pending) = match read_inbound_handshake(
+            label,
+            &mut reader,
+            &mut writer,
+            secrets,
+            faketls_domain,
+            config.faketls_replay_cache_size,
+        )
+        .await
+        {
+            Ok(handshake) => handshake,
+            Err(NotOurs::Mask(sent)) if config.faketls_mask => {
+                return Err(Reject::Mask {
+                    reader,
+                    writer,
+                    sent,
+                    domain: faketls_domain.unwrap_or_default().to_string(),
+                });
+            }
+            Err(NotOurs::Mask(_) | NotOurs::Close) => return Err(Reject::Close),
+        };
         let faketls = faketls_domain.is_some();
         let reader = ClientReader::new(reader, faketls.then_some(pending));
         let writer = ClientWriter::new(writer, faketls);
@@ -122,9 +128,11 @@ async fn read_inbound_handshake(
     writer: &mut TcpWriter,
     secrets: &[Vec<u8>],
     faketls_domain: Option<&str>,
+    replay_cache_size: usize,
 ) -> Result<([u8; 64], PendingData), NotOurs> {
     if let Some(domain) = faketls_domain {
-        return accept_inbound_faketls(label, reader, writer, secrets, domain).await;
+        return accept_inbound_faketls(label, reader, writer, secrets, domain, replay_cache_size)
+            .await;
     }
 
     let mut handshake_buf = [0u8; 64];
@@ -143,6 +151,7 @@ async fn accept_inbound_faketls(
     writer: &mut TcpWriter,
     secrets: &[Vec<u8>],
     expected_domain: &str,
+    replay_cache_size: usize,
 ) -> Result<([u8; 64], PendingData), NotOurs> {
     let Some(record) = read_tls_record_bytes(reader, TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM)
         .await
@@ -156,11 +165,11 @@ async fn accept_inbound_faketls(
         return Err(NotOurs::Close);
     }
 
-    let Some((hello, matched_secret)) = secrets.iter().find_map(|secret| {
-        parse_faketls_client_hello(&record, secret).map(|hello| (hello, secret))
+    let Some(((hello, timestamp), matched_secret)) = secrets.iter().find_map(|secret| {
+        parse_faketls_client_hello_signed(&record, secret).map(|signed| (signed, secret))
     }) else {
         debug!(
-            "[{}] FakeTLS hello not signed with a secret: masking",
+            "[{}] FakeTLS hello not signed with a secret: rejected",
             label
         );
         return Err(NotOurs::Mask(record));
@@ -168,7 +177,7 @@ async fn accept_inbound_faketls(
 
     if hello.hostname.as_deref() != Some(expected_domain) {
         debug!(
-            "[{}] FakeTLS SNI mismatch: got {:?}, expected {}: masking",
+            "[{}] FakeTLS SNI mismatch: got {:?}, expected {}: rejected",
             label, hello.hostname, expected_domain
         );
         return Err(NotOurs::Mask(record));
@@ -177,17 +186,17 @@ async fn accept_inbound_faketls(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    if !faketls_timestamp_fresh(hello.timestamp, now) {
+    if !faketls_timestamp_fresh(timestamp, now) {
         debug!(
-            "[{}] FakeTLS hello signed {}s away from now: masking",
+            "[{}] FakeTLS hello signed {}s away from now: rejected",
             label,
-            now.abs_diff(u64::from(hello.timestamp))
+            now.abs_diff(u64::from(timestamp))
         );
         return Err(NotOurs::Mask(record));
     }
 
-    if !faketls_random_first_seen(hello.random) {
-        debug!("[{}] FakeTLS hello replayed: masking", label);
+    if !faketls_random_first_seen(hello.random, replay_cache_size) {
+        debug!("[{}] FakeTLS hello replayed: rejected", label);
         return Err(NotOurs::Mask(record));
     }
 

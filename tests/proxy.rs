@@ -1004,11 +1004,38 @@ async fn inbound_faketls_tolerates_a_slightly_oversized_record() {
 }
 
 #[tokio::test]
-async fn inbound_faketls_masks_a_client_hello_for_another_hostname() {
+async fn inbound_faketls_rejects_a_client_hello_for_another_hostname() {
     let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
     let config = proxy_config(
         &format!("http://{proxy_addr}"),
         &["--listen-faketls-domain", "example.com"],
+    );
+    let secret = config.secret_bytes();
+
+    let (mut client, handler) = start_proxy_connection(config).await;
+
+    let mut client_hello = build_faketls_client_hello("not-the-configured.example");
+    sign_faketls_client_hello(&mut client_hello, &secret);
+    client.write_all(&client_hello).await.unwrap();
+    drop(client);
+
+    await_proxy_handler(handler).await;
+
+    // Masking is off by default: no outbound connection at all.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), proxy_task)
+            .await
+            .is_err(),
+        "an SNI mismatch must not trigger an outbound connection"
+    );
+}
+
+#[tokio::test]
+async fn inbound_faketls_masks_a_client_hello_for_another_hostname() {
+    let (proxy_addr, proxy_task) = rejecting_http_proxy().await;
+    let config = proxy_config(
+        &format!("http://{proxy_addr}"),
+        &["--listen-faketls-domain", "example.com", "--faketls-mask"],
     );
     let secret = config.secret_bytes();
 

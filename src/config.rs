@@ -248,6 +248,28 @@ pub struct Config {
     #[arg(long = "listen-faketls-domain", env = "TG_LISTEN_FAKETLS_DOMAIN")]
     pub listen_faketls_domain: Option<String>,
 
+    /// Relay a FakeTLS ClientHello that fails the checks (wrong secret, wrong
+    /// SNI, signed too far from our clock, replayed) to the real site of the
+    /// FakeTLS domain on port 443 instead of closing the connection, so an
+    /// active prober sees that site rather than a proxy that hangs up.
+    ///
+    /// Off by default: every relayed connection costs one more outbound
+    /// socket and two 16 KiB buffers for as long as it lasts.
+    #[arg(long = "faketls-mask", env = "TG_FAKETLS_MASK")]
+    pub faketls_mask: bool,
+
+    /// How many accepted FakeTLS client randoms to remember to detect
+    /// replayed hellos.  An entry is kept for 241 s (twice the ±120 s time
+    /// window, plus one); when the cache is full the oldest entries are
+    /// dropped earlier, and a replay of a dropped hello is no longer caught.
+    /// Each entry takes about 150 bytes.
+    #[arg(
+        long = "faketls-replay-cache-size",
+        default_value = "4096",
+        env = "TG_FAKETLS_REPLAY_CACHE_SIZE"
+    )]
+    pub faketls_replay_cache_size: usize,
+
     /// Target IP for a DC, e.g. `--dc-ip 2:149.154.167.220`.
     /// Repeating a DC selects its last target with an available local route.
     /// Default: DC 2 and DC 4 → 149.154.167.220

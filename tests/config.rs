@@ -549,6 +549,8 @@ fn timeout_and_cooldown_defaults_match_the_documented_values() {
     assert_eq!(cfg.pool_size, 4);
     assert_eq!(cfg.pool_max_age, 55);
     assert!(!cfg.pool_auto_renew);
+    assert!(!cfg.faketls_mask);
+    assert_eq!(cfg.faketls_replay_cache_size, 4096);
     assert_eq!(cfg.port, 1443);
 }
 
@@ -916,7 +918,12 @@ fn pool_renewal_and_faketls_options_parse() {
     let cfg = Config::try_parse_from([
         "tg-ws-proxy",
         "--pool-auto-renew",
+        "--faketls-mask",
+        "--faketls-replay-cache-size",
+        "100",
     ])
     .unwrap();
     assert!(cfg.pool_auto_renew);
+    assert!(cfg.faketls_mask);
+    assert_eq!(cfg.faketls_replay_cache_size, 100);
 }

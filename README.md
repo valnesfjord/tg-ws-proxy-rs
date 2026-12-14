@@ -289,6 +289,8 @@ tg-ws-proxy [OPTIONS]
 | `--link-ip <IP>` | auto-detected | IP shown in the `tg://` link (see [Router deployment](docs/Deployment.md#router-deployment)) |
 | `--secret <HEX>` | random | 32 hex-char MTProto secret (repeatable / comma-separated for per-user secrets) |
 | `--listen-faketls-domain <DOMAIN>` | — | Accept inbound clients with `ee` FakeTLS and advertise this SNI domain in the link |
+| `--faketls-mask` | off | Relay a FakeTLS hello that fails the checks to the real site of the FakeTLS domain instead of closing it (`TG_FAKETLS_MASK`). Costs one outbound socket and two 16 KiB buffers per relayed connection |
+| `--faketls-replay-cache-size <N>` | `4096` | Accepted FakeTLS hellos remembered to catch replays, each for 241 s; when full, the oldest are dropped earlier (`TG_FAKETLS_REPLAY_CACHE_SIZE`) |
 | `--transparent` | off | Intercept Telegram TCP from LAN with Linux TPROXY on `--port` (`TG_TRANSPARENT`). See [transparent mode setup](docs/OpenWrtPackage.md#transparent-telegram). |
 | `--transparent-port <PORT>` | unset | Keep MTProto on `--port` and intercept LAN traffic on this separate port (`TG_TRANSPARENT_PORT`). |
 | `--transparent-interface <IFACE>` | `br-lan` | Incoming LAN interface for `--transparent`. Repeat the flag or separate interface names with commas (`TG_TRANSPARENT_INTERFACE`). |
