@@ -684,6 +684,16 @@ pub fn faketls_random_first_seen(random: [u8; TLS_DIGEST_LEN]) -> bool {
 /// Hand a connection that is not ours to the real site behind the FakeTLS
 /// domain, replaying what the client already sent, so a prober sees that
 /// site's answer instead of a proxy that hangs up.
+///
+/// The relay ends, and frees the connection's slot, when:
+/// - the site closes or fails: whatever the client still has open, there is
+///   nothing left to tell it;
+/// - the client fails;
+/// - neither side has sent anything for `idle_timeout` (0 disables this,
+///   as for `--client-idle-timeout`).
+///
+/// When the client only closes its sending side, the site is told so and may
+/// still finish its answer.
 pub async fn faketls_mask<R, W>(
     outbound: &crate::outbound::OutboundConnector,
     domain: &str,
@@ -691,6 +701,7 @@ pub async fn faketls_mask<R, W>(
     sent: &[u8],
     mut reader: R,
     mut writer: W,
+    idle_timeout: Duration,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -706,15 +717,60 @@ pub async fn faketls_mask<R, W>(
     if up_writer.write_all(sent).await.is_err() {
         return;
     }
+    let activity = crate::inbound::ClientActivity::new();
     let to_site = async {
-        let _ = tokio::io::copy(&mut reader, &mut up_writer).await;
-        let _ = up_writer.shutdown().await;
+        if mask_copy(&mut reader, &mut up_writer, &activity)
+            .await
+            .is_ok()
+        {
+            // The client is done sending; let the site finish its answer.
+            let _ = up_writer.shutdown().await;
+            std::future::pending::<()>().await;
+        }
     };
     let to_client = async {
-        let _ = tokio::io::copy(&mut up_reader, &mut writer).await;
+        let _ = mask_copy(&mut up_reader, &mut writer, &activity).await;
         let _ = writer.shutdown().await;
     };
-    tokio::join!(to_site, to_client);
+    let idle = async {
+        if idle_timeout.is_zero() {
+            std::future::pending::<()>().await;
+        }
+        activity.wait_for_idle(idle_timeout).await;
+        debug!(
+            "FakeTLS masking to {domain} closed after {}s of inactivity",
+            idle_timeout.as_secs()
+        );
+    };
+    tokio::select! {
+        () = to_client => {}
+        () = to_site => {}
+        () = idle => {}
+    }
 }
 
+/// Copy until EOF (`Ok`) or an error, recording every read and write.
+async fn mask_copy<R, W>(
+    from: &mut R,
+    to: &mut W,
+    activity: &crate::inbound::ClientActivity,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; MASK_BUFFER];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        activity.record();
+        to.write_all(&buf[..n]).await?;
+        to.flush().await?;
+        activity.record();
+    }
+}
+
+const MASK_BUFFER: usize = 16 * 1024;
 const MASK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

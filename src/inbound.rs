@@ -96,6 +96,11 @@ impl Session {
 pub(crate) struct ClientActivity(Arc<Mutex<Instant>>);
 
 impl ClientActivity {
+    /// A clock that starts now, for a connection that is not a [`Session`].
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
     pub(crate) fn record(&self) {
         *self.0.lock().unwrap() = Instant::now();
     }
@@ -210,7 +215,16 @@ pub(crate) async fn serve<I: Inbound>(
             domain,
         })) => Either::Right(Either::Right(async move {
             let outbound = runtime.outbound();
-            crate::faketls::faketls_mask(outbound, &domain, 443, &sent, reader, writer).await;
+            crate::faketls::faketls_mask(
+                outbound,
+                &domain,
+                443,
+                &sent,
+                reader,
+                writer,
+                idle_timeout,
+            )
+            .await;
         })),
         Ok(Err(Reject::Close)) => return,
         Err(_) => {

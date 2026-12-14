@@ -323,7 +323,16 @@ async fn masking_relays_the_hello_and_the_rest_to_the_site() {
         let (conn, _) = front.accept().await.unwrap();
         let (reader, writer) = conn.into_split();
         let outbound = tg_ws_proxy_rs::outbound::OutboundConnector::direct();
-        faketls_mask(&outbound, "127.0.0.1", site_port, b"hello", reader, writer).await;
+        faketls_mask(
+            &outbound,
+            "127.0.0.1",
+            site_port,
+            b"hello",
+            reader,
+            writer,
+            IDLE,
+        )
+        .await;
     });
 
     let mut client = TcpStream::connect(front_addr).await.unwrap();
@@ -334,4 +343,152 @@ async fn masking_relays_the_hello_and_the_rest_to_the_site() {
     assert_eq!(&site_task.await.unwrap(), b"hello rest");
     drop(client);
     proxy_task.await.unwrap();
+}
+
+/// The masking relay's idle timeout in tests that are not about it: long
+/// enough that it never ends a test by itself.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// A masking relay in front of a site run by `site`, returning the address
+/// clients connect to and the relay task.
+async fn masked_site<F, Fut>(
+    idle: std::time::Duration,
+    site: F,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use tokio::net::TcpListener;
+
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_port = site_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (conn, _) = site_listener.accept().await.unwrap();
+        site(conn).await;
+    });
+
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let relay = tokio::spawn(async move {
+        let (conn, _) = front.accept().await.unwrap();
+        let (reader, writer) = conn.into_split();
+        let outbound = tg_ws_proxy_rs::outbound::OutboundConnector::direct();
+        faketls_mask(
+            &outbound,
+            "127.0.0.1",
+            site_port,
+            b"hello",
+            reader,
+            writer,
+            idle,
+        )
+        .await;
+    });
+    (front_addr, relay)
+}
+
+#[tokio::test]
+async fn masking_ends_when_the_site_closes_while_the_client_stays_open() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (addr, relay) = masked_site(IDLE, |mut conn| async move {
+        let mut hello = [0u8; 5];
+        conn.read_exact(&mut hello).await.unwrap();
+        conn.write_all(b"bye").await.unwrap();
+        // The site closes; the client below never closes its sending side.
+    })
+    .await;
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+        .await
+        .expect("the client gets EOF after the site closes")
+        .unwrap();
+    assert_eq!(answer, b"bye");
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .expect("the relay ends although the client is still connected")
+        .unwrap();
+    // The client kept its side open until here.
+    drop(client);
+}
+
+#[tokio::test]
+async fn masking_lets_the_site_answer_after_the_client_stops_sending() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (addr, relay) = masked_site(IDLE, |mut conn| async move {
+        // Answer only once the client has sent everything.
+        let mut request = Vec::new();
+        conn.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"hello request");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn.write_all(b"answer").await.unwrap();
+    })
+    .await;
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client.write_all(b" request").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer, b"answer");
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn masking_closes_a_connection_idle_on_both_sides() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+
+    let (addr, relay) = masked_site(Duration::from_millis(300), |mut conn| async move {
+        // Read the hello, then stay connected without a word.
+        let mut hello = [0u8; 5];
+        conn.read_exact(&mut hello).await.unwrap();
+        let _ = conn.read_to_end(&mut Vec::new()).await;
+    })
+    .await;
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let started = Instant::now();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+        .await
+        .expect("the relay closes an idle connection")
+        .unwrap();
+    assert!(answer.is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn masking_keeps_an_idle_connection_when_the_timeout_is_zero() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    let (addr, relay) = masked_site(Duration::ZERO, |mut conn| async move {
+        let mut hello = [0u8; 5];
+        conn.read_exact(&mut hello).await.unwrap();
+        let _ = conn.read_to_end(&mut Vec::new()).await;
+    })
+    .await;
+
+    let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!relay.is_finished());
+    relay.abort();
+    drop(client);
 }
