@@ -166,18 +166,41 @@ async fn an_aborted_direction_still_reports_the_bytes_it_moved() {
 
 #[tokio::test]
 async fn dropping_a_bridge_before_its_first_poll_cancels_the_upload() {
-    let (sender, dropped) = tokio::sync::oneshot::channel::<()>();
-    let upload = tokio::spawn(async move {
-        let _sender = sender;
-        std::future::pending::<()>().await;
-    });
-    drop(join_bridge(AbortOnDrop(upload), std::future::pending()));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(2), dropped)
-            .await
-            .expect("unpolled bridge leaked an upload task")
-            .is_err()
-    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (inbound, label) = listener.accept().await.unwrap();
+    let outbound = TcpStream::connect(addr).await.unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    let (reader, writer) = inbound.into_split();
+    let (rem_reader, rem_writer) = outbound.into_split();
+    let (tg_enc, tg_dec) = build_raw_ciphers(&generate_relay_init(ProtoTag::Intermediate, 2));
+    drop(bridge_relay(
+        ClientReader::new(reader, None),
+        ClientWriter::new(writer, false),
+        RelayParams {
+            label,
+            rem_reader,
+            rem_writer,
+            ciphers: BridgeCiphers {
+                clt_dec: ClientCipher(None),
+                clt_enc: ClientCipher(None),
+                tg_enc,
+                tg_dec,
+            },
+            faketls: false,
+            kind: "TCP",
+            dc: 2,
+            is_media: false,
+        },
+    ));
+    // Keep the client open. Only cancellation can release the upload writer.
+    let n = tokio::time::timeout(Duration::from_secs(2), upstream.read(&mut [0]))
+        .await
+        .expect("unpolled bridge leaked an upload task")
+        .unwrap();
+    assert_eq!(n, 0);
+    drop(client);
 }
 
 #[tokio::test]
@@ -636,6 +659,26 @@ fn probe(runtime: &Arc<Runtime>, ip: &str, cooldown: Duration) -> IpProbe {
         connect_timeout: Duration::from_millis(500),
         cooldown,
     }
+}
+
+#[tokio::test]
+async fn a_queued_refill_rechecks_the_ip_cooldown_without_another_pool_lookup() {
+    const IP: &str = "192.0.2.23";
+    let (runtime, dials) = probe_outbound(true).await;
+    let pool = Arc::new(WsPool::with_runtime(1, Duration::from_secs(60), runtime));
+    assert!(pool.get(2, false, IP, true, true).await.is_none());
+    // The refill is queued on this thread. Another DC sharing the address
+    // can report a timeout before the task gets a chance to start dialing.
+    IP_FAIL.set(IP.to_string(), Duration::from_secs(60));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&pool) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("refill did not finish");
+    IP_FAIL.clear(IP);
+    assert_eq!(dials.load(Ordering::SeqCst), 0);
 }
 
 async fn probe_finished(ip: &str) -> bool {

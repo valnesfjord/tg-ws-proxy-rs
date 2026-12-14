@@ -53,16 +53,21 @@ async fn pool_refill_dials_through_the_outbound_connector() {
 
 #[tokio::test]
 async fn a_hit_during_a_direct_refill_is_also_replaced() {
-    hit_during_refill(true).await;
+    hit_during_refill(true, "203.0.113.10").await;
+}
+
+#[tokio::test]
+async fn a_follow_up_refill_uses_the_latest_route_to_the_dc() {
+    hit_during_refill(true, "203.0.113.11").await;
 }
 
 #[tokio::test]
 async fn a_cooldown_during_a_direct_refill_vetoes_the_next_dial() {
-    hit_during_refill(false).await;
+    hit_during_refill(false, "203.0.113.10").await;
 }
 
 #[allow(clippy::result_large_err)] // tungstenite's server handshake callback
-async fn hit_during_refill(allow_refill: bool) {
+async fn hit_during_refill(allow_refill: bool, next_target: &str) {
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -78,8 +83,12 @@ async fn hit_during_refill(allow_refill: bool) {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let upgrade = async |mut socket: TcpStream| {
-        common::read_http_connect_request(&mut socket).await;
+    let upgrade = async |mut socket: TcpStream, target: &str| {
+        let request = common::read_http_connect_request(&mut socket).await;
+        assert!(
+            request.starts_with(&format!("CONNECT {target}:443 ")),
+            "{request}"
+        );
         socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         let tls = acceptor.accept(socket).await.unwrap();
         tokio_tungstenite::accept_hdr_async(
@@ -107,21 +116,25 @@ async fn hit_during_refill(allow_refill: bool) {
     let outbound =
         OutboundConnector::from_config(Some(&format!("http://{addr}")), None, false).unwrap();
     let pool = pool_with_outbound(2, outbound);
-    let take = |refill| pool.get(2, false, "203.0.113.10", true, refill);
+    let initial_target = "203.0.113.10";
+    let take = |refill| pool.get(2, false, initial_target, true, refill);
     tokio::time::timeout(common::TASK_TIMEOUT, async {
         let ((), _warm) = tokio::join!(pool.warmup(&config), async {
             [
-                upgrade(listener.accept().await.unwrap().0).await,
-                upgrade(listener.accept().await.unwrap().0).await,
+                upgrade(listener.accept().await.unwrap().0, initial_target).await,
+                upgrade(listener.accept().await.unwrap().0, initial_target).await,
             ]
         });
         let _first = take(true).await.unwrap();
         // The refill has counted one free slot and is blocked on CONNECT.
         let (dial, _) = listener.accept().await.unwrap();
-        let _second = take(allow_refill).await.unwrap();
-        let _replacement = upgrade(dial).await;
+        let _second = pool
+            .get(2, false, next_target, true, allow_refill)
+            .await
+            .unwrap();
+        let _replacement = upgrade(dial, initial_target).await;
         if allow_refill {
-            let _extra = upgrade(listener.accept().await.unwrap().0).await;
+            let _extra = upgrade(listener.accept().await.unwrap().0, next_target).await;
         } else {
             // The refill task holds the only other Arc until it exits.
             while Arc::strong_count(&pool) > 1 {

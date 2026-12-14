@@ -101,6 +101,10 @@ static UPSTREAM_FAIL: CooldownMap<String> = CooldownMap::new();
 /// Per-Worker cooldown for the Cloudflare Worker path.
 static CF_WORKER_FAIL: CooldownMap<String> = CooldownMap::new();
 
+pub(crate) fn direct_refill_allowed(target_ip: &str) -> bool {
+    !IP_FAIL.active(target_ip)
+}
+
 fn upstream_key(host: &str, port: u16) -> String {
     format!("{}:{}", host, port)
 }
@@ -729,7 +733,7 @@ impl Route<'_> {
                 self.is_media,
                 target_ip,
                 self.config.skip_tls_verify,
-                !IP_FAIL.active(target_ip),
+                direct_refill_allowed(target_ip),
             )
             .await;
         if let Some(ws) = pooled {

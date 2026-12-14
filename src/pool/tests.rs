@@ -5,9 +5,9 @@ fn direct_refill_is_reserved_before_a_task_can_be_spawned() {
     let pool = WsPool::new(4, Duration::from_secs(60));
     let key = (2, true);
 
-    assert!(pool.reserve_refill(key));
+    let _guard = RefillGuard::reserve(&pool.refilling, key).unwrap();
     for _ in 0..1_000 {
-        assert!(!pool.reserve_refill(key));
+        assert!(RefillGuard::reserve(&pool.refilling, key).is_none());
     }
     assert_eq!(pool.refilling.lock().unwrap().len(), 1);
 }
@@ -17,9 +17,9 @@ fn cloudflare_refill_is_reserved_before_a_task_can_be_spawned() {
     let pool = WsPool::new(4, Duration::from_secs(60));
     let key = (CfTier::Worker, 2, true);
 
-    assert!(pool.reserve_cf_refill(key));
+    let _guard = RefillGuard::reserve(&pool.cf_refilling, key).unwrap();
     for _ in 0..1_000 {
-        assert!(!pool.reserve_cf_refill(key));
+        assert!(RefillGuard::reserve(&pool.cf_refilling, key).is_none());
     }
     assert_eq!(pool.cf_refilling.lock().unwrap().len(), 1);
 }
@@ -29,10 +29,38 @@ async fn a_direct_miss_burst_spawns_one_refill_task() {
     let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
 
     for _ in 0..1_000 {
-        pool.schedule_refill(2, true, "203.0.113.10", false);
+        pool.schedule_refill((2, true));
     }
 
     assert_eq!(pool.refill_task_spawns.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn unpolled_refills_release_their_reservations_on_shutdown() {
+    let pool = Arc::new(WsPool::new(1, Duration::from_secs(60)));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        pool.get(2, false, "203.0.113.10", false, true).await;
+        pool.cf_prefetch(worker_target());
+    });
+    drop(runtime);
+    assert!(pool.refilling.lock().unwrap().is_empty());
+    assert!(pool.cf_refilling.lock().unwrap().is_empty());
+}
+
+fn worker_target() -> CfTarget {
+    CfTarget {
+        tier: CfTier::Worker,
+        dc: 2,
+        is_media: true,
+        dst: "149.154.167.51".to_string(),
+        domain: "worker.example".to_string(),
+        skip_tls_verify: false,
+        connect_timeout: Duration::from_secs(1),
+        disable_tls: false,
+    }
 }
 
 #[tokio::test]
@@ -40,16 +68,7 @@ async fn a_cloudflare_prefetch_burst_spawns_one_refill_task() {
     let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
 
     for _ in 0..1_000 {
-        pool.cf_prefetch(CfTarget {
-            tier: CfTier::Worker,
-            dc: 2,
-            is_media: true,
-            dst: "149.154.167.51".to_string(),
-            domain: "worker.example".to_string(),
-            skip_tls_verify: false,
-            connect_timeout: Duration::from_secs(1),
-            disable_tls: false,
-        });
+        pool.cf_prefetch(worker_target());
     }
 
     assert_eq!(pool.cf_refill_task_spawns.load(Ordering::Relaxed), 1);
