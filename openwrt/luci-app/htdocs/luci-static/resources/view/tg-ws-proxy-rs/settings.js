@@ -625,6 +625,8 @@ return view.extend({
 		o = addValue(s, 'performance', 'pool_max_age', _('Pool maximum age'),
 			_('Maximum age of a pooled connection in seconds.'), 'uinteger', '55', '55');
 		o.rmempty = false;
+		o = addFlag(s, 'performance', 'pool_auto_renew', _('Keep the pool warm while idle'),
+			_('Replace pooled connections as they expire, so the first request after a pause is fast. Opens new WebSocket connections in the background about once per pool maximum age.'), '0');
 		o = addValue(s, 'performance', 'buf_kb', _('Buffer size (KiB)'), null,
 			'uinteger', '256', '256');
 		o.rmempty = false;

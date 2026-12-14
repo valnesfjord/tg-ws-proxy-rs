@@ -632,6 +632,18 @@ pub struct Config {
     #[arg(long = "pool-max-age", default_value = "55", env = "TG_POOL_MAX_AGE")]
     pub pool_max_age: u64,
 
+    /// Renew warm pool buckets on a timer, just after their connections reach
+    /// `--pool-max-age`, so the first client after an idle spell still finds
+    /// a ready connection.
+    ///
+    /// Off by default because it adds background traffic: every warm bucket
+    /// opens `--pool-size` new WebSockets about once per `--pool-max-age`
+    /// even when nobody uses the proxy.  Without it the pool is still filled
+    /// at start and refilled after a client takes a connection.  Has no
+    /// effect with `--pool-size 0`.
+    #[arg(long = "pool-auto-renew", env = "TG_POOL_AUTO_RENEW")]
+    pub pool_auto_renew: bool,
+
     /// Test configured Cloudflare proxy domains and upstream MTProto proxies
     /// for suitability, then exit.
     ///

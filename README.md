@@ -299,6 +299,7 @@ tg-ws-proxy [OPTIONS]
 | `--dc-ip <DC:IP>` | DC2 + DC4 | Target IP per DC (repeatable); omit when using `--cf-domain` to let CF proxy handle all DCs |
 | `--buf-kb <KB>` | `256` | Socket buffer size (accepted but currently unused) |
 | `--pool-size <N>` | `4` | Pre-warmed WS connections per DC |
+| `--pool-auto-renew` | off | Replace pooled connections as they expire, so the pool stays warm while idle (`TG_POOL_AUTO_RENEW`). Opens `--pool-size` new WebSockets per bucket about every `--pool-max-age` |
 | `--cf-domain <DOMAIN>` | — | Cloudflare-proxied domain(s) for alternative WS routing, comma-separated |
 | `--cf-worker-domain <DOMAIN>` | — | Cloudflare Worker domain(s) for TCP-tunnel fallback, comma-separated/repeatable |
 | `--default-domains` | off | Fetch the community CF proxy domain list from GitHub and refresh it hourly (no Cloudflare setup needed) |

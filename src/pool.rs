@@ -137,6 +137,8 @@ pub struct WsPool {
     /// (a single HashSet insert/remove) and never holds the lock across an
     /// await point, which enables a simple Drop-based cleanup guard.
     refilling: StdMutex<HashSet<PoolKey>>,
+    /// Whether warm buckets are renewed on a timer (`--pool-auto-renew`).
+    auto_renew: bool,
     /// Buckets with a renewal timer asleep, so a bucket that is filled again
     /// and again (by warmup, by refills after hits) still has one timer.
     renewing: StdMutex<HashSet<PoolKey>>,
@@ -179,6 +181,7 @@ impl WsPool {
             cf_idle: Mutex::new(HashMap::new()),
             cf_refilling: StdMutex::new(HashSet::new()),
             refilling: StdMutex::new(HashSet::new()),
+            auto_renew: false,
             renewing: StdMutex::new(HashSet::new()),
             #[cfg(test)]
             refill_task_spawns: AtomicUsize::new(0),
@@ -187,6 +190,12 @@ impl WsPool {
             #[cfg(test)]
             renewal_spawns: AtomicUsize::new(0),
         }
+    }
+
+    /// Renew warm buckets on a timer (`--pool-auto-renew`); off by default.
+    pub(crate) fn with_auto_renew(mut self, enabled: bool) -> Self {
+        self.auto_renew = enabled;
+        self
     }
 
     pub(crate) fn runtime(&self) -> &Arc<Runtime> {
@@ -366,7 +375,24 @@ impl WsPool {
     }
 
     /// Warm up the pool for all configured DCs on startup.
-    pub async fn warmup(self: &Arc<Self>, config: &Config) {
+    ///
+    /// Schedules no renewal timers; the proxy itself starts with
+    /// [`Self::warmup_and_renew`].
+    pub async fn warmup(&self, config: &Config) {
+        self.warmup_buckets(config).await;
+    }
+
+    /// [`Self::warmup`], then, with `--pool-auto-renew`, a renewal timer for
+    /// every bucket it filled.
+    pub(crate) async fn warmup_and_renew(self: &Arc<Self>, config: &Config) {
+        for (dc, ip, is_media) in self.warmup_buckets(config).await {
+            self.renew_from_bucket(dc, is_media, &ip, config.skip_tls_verify)
+                .await;
+        }
+    }
+
+    /// Fill every configured bucket and return the ones that got connections.
+    async fn warmup_buckets(&self, config: &Config) -> Vec<(u32, String, bool)> {
         let dc_redirects = self.runtime.direct_dc_redirects(config);
         let skip_tls = config.skip_tls_verify;
         let pool_size = self.pool_size;
@@ -396,9 +422,10 @@ impl WsPool {
             })
             .buffer_unordered(WARMUP_BUCKET_CONCURRENCY);
 
+        let mut warmed = Vec::new();
         while let Some((dc, ip, is_media, new_conns)) = batches.next().await {
             if !new_conns.is_empty() {
-                self.schedule_renewal(dc, is_media, &ip, skip_tls);
+                warmed.push((dc, ip, is_media));
             }
             let mut lock = self.idle.lock().await;
             let bucket = lock.entry((dc, is_media)).or_default();
@@ -415,6 +442,7 @@ impl WsPool {
         }
 
         debug!("WS pool warmup complete");
+        warmed
     }
 
     // ── Internal ─────────────────────────────────────────────────────────
@@ -435,39 +463,70 @@ impl WsPool {
         });
     }
 
-    /// Come back just after the connections opened now reach `max_age` and
-    /// replace them, so a bucket stays warm while the proxy runs instead of
-    /// going cold one idle minute after the last hit.  Without it the first
-    /// client after a quiet spell pays the whole TLS + WebSocket handshake,
-    /// which on a filtered network can take seconds.
-    ///
-    /// A bucket has at most one timer asleep: while one is pending, further
-    /// calls for the same `(dc, is_media)` do nothing.  The timer holds only a
-    /// [`Weak`] reference, so it does not keep a stopped proxy's pool alive;
-    /// if the pool is gone when it wakes, it ends without dialling.
-    fn schedule_renewal(
+    fn renews(&self) -> bool {
+        self.auto_renew && self.pool_size > 0
+    }
+
+    /// With `--pool-auto-renew`, come back just after the oldest connection
+    /// now in the bucket reaches `max_age` and top the bucket up, so it stays
+    /// warm while the proxy runs instead of going cold one idle minute after
+    /// the last hit.  Without it the first client after a quiet spell pays
+    /// the whole TLS + WebSocket handshake, which on a filtered network can
+    /// take seconds.  An empty bucket gets no timer: the next client refills
+    /// it.
+    async fn renew_from_bucket(
         self: &Arc<Self>,
         dc: u32,
         is_media: bool,
         target_ip: &str,
         skip_tls: bool,
     ) {
+        if !self.renews() {
+            return;
+        }
+        let oldest = self
+            .idle
+            .lock()
+            .await
+            .get(&(dc, is_media))
+            .and_then(|bucket| bucket.iter().map(|entry| entry.created).min());
+        if let Some(oldest) = oldest {
+            let at = oldest + self.max_age + RENEW_AFTER_EXPIRY;
+            self.schedule_renewal_at(dc, is_media, target_ip, skip_tls, at);
+        }
+    }
+
+    /// A bucket has at most one timer asleep: while one is pending, further
+    /// calls for the same `(dc, is_media)` do nothing.  That timer is never
+    /// later than needed, because a bucket only gains connections newer than
+    /// the one it was set for; when it fires, the refill sets the next one
+    /// from whatever the bucket then holds, even if it had nothing to add.
+    ///
+    /// The timer holds only a [`Weak`] reference, so it does not keep a
+    /// stopped proxy's pool alive; if the pool is gone when it wakes, it ends
+    /// without dialling.
+    fn schedule_renewal_at(
+        self: &Arc<Self>,
+        dc: u32,
+        is_media: bool,
+        target_ip: &str,
+        skip_tls: bool,
+        at: Instant,
+    ) {
         let key = (dc, is_media);
-        if self.pool_size == 0 || !self.renewing.lock().unwrap().insert(key) {
+        if !self.renews() || !self.renewing.lock().unwrap().insert(key) {
             return;
         }
         let pool: Weak<Self> = Arc::downgrade(self);
         let target_ip = target_ip.to_string();
-        let delay = self.max_age + RENEW_AFTER_EXPIRY;
         #[cfg(test)]
         self.renewal_spawns.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
             let Some(pool) = pool.upgrade() else {
                 return;
             };
-            // Free the slot first: a successful refill schedules the next
-            // renewal for this bucket.
+            // Free the slot first: the refill sets the next timer.
             pool.renewing.lock().unwrap().remove(&key);
             pool.schedule_refill(dc, is_media, &target_ip, skip_tls);
         });
@@ -507,6 +566,11 @@ impl WsPool {
             }
             let current = lock.get(&(dc, is_media)).map_or(0, |b| b.len());
             if current >= self.pool_size {
+                // Full of fresh connections, e.g. refilled after a hit while
+                // an older timer slept: the next timer follows them.
+                drop(lock);
+                self.renew_from_bucket(dc, is_media, &target_ip, skip_tls)
+                    .await;
                 return;
             }
 
@@ -537,9 +601,9 @@ impl WsPool {
                 media_tag(is_media),
                 lock.get(&(dc, is_media)).map_or(0, |b| b.len())
             );
-            drop(lock);
-            self.schedule_renewal(dc, is_media, &target_ip, skip_tls);
         }
+        self.renew_from_bucket(dc, is_media, &target_ip, skip_tls)
+            .await;
     }
 
     async fn cf_refill_reserved(&self, target: CfTarget, proxy_order: Option<Arc<[String]>>) {

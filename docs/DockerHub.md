@@ -131,6 +131,7 @@ Every flag except `--dc-ip` also has a `TG_*` environment variable. Booleans acc
 | `TG_SOCKS_DC` | `--socks-dc` | built-in map | Extra SOCKS destination → DC mappings, signed `DC:IP` (`-2` = DC2 media) |
 | — | `--dc-ip <DC:IP>` | DC2 + DC4 | Target IP per DC (repeatable). No env var — pass it as an argument |
 | `TG_POOL_SIZE` | `--pool-size` | `4` | Pre-warmed WS connections per DC |
+| `TG_POOL_AUTO_RENEW` | `--pool-auto-renew` | `false` | Keep the pool warm while idle by replacing connections as they expire (background WebSockets) |
 | `TG_MAX_CONNECTIONS` | `--max-connections` | auto | Max concurrent client connections |
 | `TG_BUF_KB` | `--buf-kb` | `256` | Socket buffer size (accepted, currently unused) |
 | `TG_DEFAULT_DOMAINS` | `--default-domains` | `false` | Use the built-in Cloudflare domain list from GitHub — no Cloudflare account needed |

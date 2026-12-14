@@ -113,6 +113,14 @@ fn old_check_and_pool_public_signatures_still_compile() {
 }
 
 #[tokio::test]
+async fn old_pool_warmup_still_takes_a_plain_reference() {
+    let config = Config::try_parse_from(["tg-ws-proxy", "--pool-size", "0"]).unwrap();
+    let pool = WsPool::new(0, Duration::from_secs(55));
+    let by_ref: &WsPool = &pool;
+    by_ref.warmup(&config).await;
+}
+
+#[tokio::test]
 async fn old_handle_client_public_signature_still_compiles() {
     let config = Config::try_parse_from(["tg-ws-proxy"]).unwrap();
     let pool = Arc::new(WsPool::new(0, Duration::from_secs(55)));
