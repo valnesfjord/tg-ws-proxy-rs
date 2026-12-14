@@ -20,6 +20,17 @@ fn client_handler_future_stays_compact() {
 }
 
 #[test]
+fn session_long_bridges_only_retain_download_state() {
+    fn size<P, F>(_: fn(ClientReader, ClientWriter, P) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    for (name, bytes) in [("WS", size(bridge_ws)), ("TCP/MTProxy", size(bridge_relay))] {
+        assert!(bytes <= 4096, "{name} bridge grew to {bytes} bytes");
+    }
+}
+
+#[test]
 fn balanced_rotates_the_starting_domain() {
     let counter = AtomicUsize::new(0);
     let workers = vec![
@@ -146,11 +157,27 @@ async fn an_aborted_direction_still_reports_the_bytes_it_moved() {
         bytes_down += 999_999;
     };
 
-    let closed_by = join_bridge(upload, download).await;
+    let closed_by = join_bridge(AbortOnDrop(upload), download).await;
 
     assert_eq!((*bytes_up.lock().unwrap(), bytes_down), (4096, 1024));
     // The upload direction ran out first, which means the client stopped.
     assert!(matches!(closed_by, ClosedBy::Client));
+}
+
+#[tokio::test]
+async fn dropping_a_bridge_before_its_first_poll_cancels_the_upload() {
+    let (sender, dropped) = tokio::sync::oneshot::channel::<()>();
+    let upload = tokio::spawn(async move {
+        let _sender = sender;
+        std::future::pending::<()>().await;
+    });
+    drop(join_bridge(AbortOnDrop(upload), std::future::pending()));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), dropped)
+            .await
+            .expect("unpolled bridge leaked an upload task")
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -160,7 +187,7 @@ async fn cancelling_a_bridge_cancels_its_upload() {
         let _sender = sender;
         std::future::pending::<()>().await;
     });
-    let mut bridge = Box::pin(join_bridge(upload, std::future::pending()));
+    let mut bridge = Box::pin(join_bridge(AbortOnDrop(upload), std::future::pending()));
     assert!(futures_util::poll!(bridge.as_mut()).is_pending());
     drop(bridge);
 
@@ -180,14 +207,14 @@ async fn the_side_that_stops_first_is_the_one_reported() {
     let upload = tokio::spawn(std::future::pending::<()>());
     let download = async {};
     assert!(matches!(
-        join_bridge(upload, download).await,
+        join_bridge(AbortOnDrop(upload), download).await,
         ClosedBy::Upstream
     ));
 
     let upload = tokio::spawn(async {});
     let download = std::future::pending::<()>();
     assert!(matches!(
-        join_bridge(upload, download).await,
+        join_bridge(AbortOnDrop(upload), download).await,
         ClosedBy::Client
     ));
 }

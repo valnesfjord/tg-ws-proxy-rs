@@ -245,10 +245,12 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
     let mut client_random = [0u8; TLS_DIGEST_LEN];
     client_random.copy_from_slice(&record[random_offset..random_offset + TLS_DIGEST_LEN]);
 
-    let mut signed = record.to_vec();
-    signed[random_offset..random_offset + TLS_DIGEST_LEN].fill(0);
+    // Authenticate with a zeroed random field without copying the whole
+    // ClientHello for every candidate secret.
     let mut mac = HmacSha256::new_from_slice(secret).ok()?;
-    mac.update(&signed);
+    mac.update(&record[..random_offset]);
+    mac.update(&[0; TLS_DIGEST_LEN]);
+    mac.update(&record[random_offset + TLS_DIGEST_LEN..]);
     let computed = mac.finalize().into_bytes();
 
     let mut xored = [0u8; TLS_DIGEST_LEN];

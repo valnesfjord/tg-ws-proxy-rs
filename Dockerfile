@@ -12,6 +12,7 @@ ARG TARGETPLATFORM
 # workspace without its manifest and a lib source -- even though
 # `default-members` keeps it out of every build in this image.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY .cargo/config.toml .cargo/config.toml
 COPY crates/android-jni/Cargo.toml ./crates/android-jni/Cargo.toml
 
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \

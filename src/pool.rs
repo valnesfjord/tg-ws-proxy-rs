@@ -115,8 +115,14 @@ impl CfTarget {
 
 type CfKey = (CfTier, u32, bool);
 type PoolKey = (u32, bool);
-type Bucket = Vec<PoolEntry>;
-type PoolMap = HashMap<PoolKey, Bucket>;
+
+#[derive(Default)]
+struct Bucket {
+    entries: Vec<PoolEntry>,
+    // A hit during a dial cannot spawn a second task. Remember the routing
+    // layer's latest verdict so a cooldown can also veto the follow-up.
+    refill_requested: bool,
+}
 
 pub struct WsPool {
     pool_size: usize,
@@ -124,7 +130,7 @@ pub struct WsPool {
     /// discarded on next use rather than handed to a client.
     max_age: Duration,
     runtime: Arc<Runtime>,
-    idle: Mutex<PoolMap>,
+    idle: Mutex<HashMap<PoolKey, Bucket>>,
     cf_idle: Mutex<HashMap<CfKey, Vec<CfEntry>>>,
     cf_refilling: StdMutex<HashSet<CfKey>>,
     /// Tracks which (dc, is_media) buckets currently have a refill in flight.
@@ -207,12 +213,16 @@ impl WsPool {
         skip_tls_verify: bool,
         allow_refill: bool,
     ) -> Option<TgWsStream> {
+        if self.pool_size == 0 {
+            return None;
+        }
         let now = Instant::now();
         let mut lock = self.idle.lock().await;
         let bucket = lock.entry((dc, is_media)).or_default();
+        bucket.refill_requested = allow_refill;
 
         // Drain from the back (LIFO) so the freshest connections are used first.
-        while let Some(mut entry) = bucket.pop() {
+        while let Some(mut entry) = bucket.entries.pop() {
             if now.saturating_duration_since(entry.created) > self.max_age {
                 // Entry is stale; drop it (close happens on drop via tungstenite).
                 continue;
@@ -232,7 +242,7 @@ impl WsPool {
                 continue;
             }
 
-            let remaining = bucket.len();
+            let remaining = bucket.entries.len();
             drop(lock);
 
             debug!(
@@ -388,7 +398,7 @@ impl WsPool {
 
         while let Some((dc, is_media, new_conns)) = batches.next().await {
             let mut lock = self.idle.lock().await;
-            let bucket = lock.entry((dc, is_media)).or_default();
+            let bucket = &mut lock.entry((dc, is_media)).or_default().entries;
 
             // A foreground request can finish refilling this bucket while
             // the startup dials are pending.
@@ -430,54 +440,54 @@ impl WsPool {
     }
 
     async fn refill_reserved(&self, dc: u32, is_media: bool, target_ip: String, skip_tls: bool) {
-        // The guard removes the key from `refilling` when it goes out of scope,
-        // covering all exit paths (normal return, early return, or panic).
-        let _guard = RefillGuard {
+        let key = (dc, is_media);
+        let guard = RefillGuard {
             set: &self.refilling,
-            key: (dc, is_media),
+            key,
         };
-
-        let needed = {
-            let lock = self.idle.lock().await;
-
-            let current = lock.get(&(dc, is_media)).map_or(0, |b| b.len());
-            if current >= self.pool_size {
-                return;
+        let mut idle = self.idle.lock().await;
+        while let Some(bucket) = idle.get_mut(&key) {
+            let needed = self.pool_size.saturating_sub(bucket.entries.len());
+            if !bucket.refill_requested || needed == 0 {
+                break;
             }
+            bucket.refill_requested = false;
+            drop(idle);
 
-            self.pool_size - current
-        };
-
-        let new_conns = self
-            .connect_batch(&target_ip, dc, is_media, skip_tls, needed)
-            .await;
-        if !new_conns.is_empty() {
-            let mut lock = self.idle.lock().await;
-            let bucket = lock.entry((dc, is_media)).or_default();
-
-            // Re-check available space; another path (e.g. warmup) may have
-            // filled the bucket while we were connecting.  Drop any surplus
-            // connections so their FDs are closed immediately.
-            let can_add = self.pool_size.saturating_sub(bucket.len());
-            for ws in new_conns.into_iter().take(can_add) {
-                bucket.push(PoolEntry {
+            let new_conns = self
+                .connect_batch(&target_ip, dc, is_media, skip_tls, needed)
+                .await;
+            let failed = new_conns.len() < needed;
+            idle = self.idle.lock().await;
+            // EMFILE recovery may have discarded the bucket during the dial.
+            let Some(bucket) = idle.get_mut(&key) else {
+                break;
+            };
+            let room = self.pool_size.saturating_sub(bucket.entries.len());
+            for ws in new_conns.into_iter().take(room) {
+                bucket.entries.push(PoolEntry {
                     ws,
                     created: Instant::now(),
                 });
             }
-
             debug!(
                 "pool refilled DC{}{}: {} ready",
                 dc,
                 media_tag(is_media),
-                lock.get(&(dc, is_media)).map_or(0, |b| b.len())
+                bucket.entries.len()
             );
+            // Never retry a failed batch in the background.
+            if failed {
+                break;
+            }
         }
+        // Release the reservation before another hit can take the idle lock.
+        drop(guard);
     }
 
     async fn cf_refill_reserved(&self, target: CfTarget, proxy_order: Option<Arc<[String]>>) {
         let key = target.key();
-        let _guard = RefillGuard {
+        let guard = RefillGuard {
             set: &self.cf_refilling,
             key,
         };
@@ -515,6 +525,7 @@ impl WsPool {
                 disable_tls: target.disable_tls,
             });
         }
+        drop(guard);
     }
 
     /// Re-open one connection of `target`'s tier through the domain that last

@@ -41,6 +41,39 @@ fn faketls_pending_uses_an_offset_and_releases_its_record() {
 }
 
 #[tokio::test]
+async fn plain_reads_grow_only_when_full_and_faketls_always_fits_a_record() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (read, _write) = server.into_split();
+    let mut reader = ClientReader::new(read, None);
+    let mut buf = reader.relay_buffer();
+    reader.pending = Some(PendingData::from_record(vec![7; 8], 0));
+    assert_eq!(reader.read_relay(&mut buf).await.unwrap(), 8);
+    assert_eq!(buf.len(), INITIAL_READ_BUF_SIZE);
+
+    reader.pending = Some(PendingData::from_record(
+        vec![9; INITIAL_READ_BUF_SIZE + 1],
+        0,
+    ));
+    let n = reader.read_relay(&mut buf).await.unwrap();
+    assert_eq!(n, INITIAL_READ_BUF_SIZE);
+    assert_eq!(buf.len(), CLIENT_READ_BUF_SIZE);
+    assert!(buf[..n].iter().all(|&b| b == 9));
+    assert_eq!(reader.read_relay(&mut buf).await.unwrap(), 1);
+    assert_eq!(buf[0], 9);
+
+    let (read, _write) = client.into_split();
+    let reader = ClientReader::new(read, Some(PendingData::default()));
+    assert_eq!(
+        reader.relay_buffer().len(),
+        TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM
+    );
+}
+
+#[tokio::test]
 async fn client_activity_restarts_the_idle_clock() {
     let timeout = Duration::from_secs(30);
     let activity = ClientActivity(Arc::new(Mutex::new(Instant::now() - timeout)));

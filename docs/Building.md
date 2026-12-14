@@ -20,6 +20,12 @@ cargo build --release --target x86_64-unknown-linux-musl
 The binary lands in `target/release/tg-ws-proxy`, or
 `target/<target>/release/tg-ws-proxy` when cross-compiling.
 
+On ARM64 Linux, Android and macOS, the repository's `.cargo/config.toml`
+enables runtime AES detection in `aes` 0.8. The same binary can use software
+AES on CPUs without the extension. If you override `RUSTFLAGS` or build the
+library from another workspace, include `--cfg aes_armv8` in the flags for
+these targets to keep automatic selection.
+
 ## Cross-platform builds with `cargo-zigbuild`
 
 [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) uses the Zig

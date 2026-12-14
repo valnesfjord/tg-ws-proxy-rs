@@ -398,8 +398,10 @@ impl Listeners {
 
 // ─── Client stream ───────────────────────────────────────────────────────────
 
-/// Buffer size for reads from the *client*.
-///
+/// Plain TCP can start small and grow on the first full read. A FakeTLS
+/// record must fit on the very first read, even for an otherwise idle client.
+pub(crate) const INITIAL_READ_BUF_SIZE: usize = 1024;
+
 /// With `--listen-faketls-domain` a client read is a whole TLS record, and
 /// `read_tls_appdata` reports a record that does not fit as `Ok(0)` — which
 /// every bridge loop reads as EOF and silently ends the session. Sizing this
@@ -500,6 +502,25 @@ impl ClientReader {
         } else {
             self.tcp.read(buf).await
         }
+    }
+
+    pub(crate) fn relay_buffer(&self) -> Vec<u8> {
+        vec![
+            0;
+            if self.faketls {
+                CLIENT_READ_BUF_SIZE
+            } else {
+                INITIAL_READ_BUF_SIZE
+            }
+        ]
+    }
+
+    pub(crate) async fn read_relay(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let n = self.read(buf).await?;
+        if n == buf.len() && n < CLIENT_READ_BUF_SIZE {
+            buf.resize(CLIENT_READ_BUF_SIZE, 0);
+        }
+        Ok(n)
     }
 
     async fn drain(mut self, idle_timeout: Duration) {
