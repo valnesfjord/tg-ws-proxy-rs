@@ -12,6 +12,7 @@ use clap::Parser;
 use tg_ws_proxy_rs::check::run_check;
 use tg_ws_proxy_rs::config::{Config, default_dc_ips, default_dc_overrides};
 use tg_ws_proxy_rs::default_domains::fetch_default_domains;
+use tg_ws_proxy_rs::faketls::{FakeTlsClientHello, TLS_DIGEST_LEN};
 use tg_ws_proxy_rs::outbound::OutboundConnector;
 use tg_ws_proxy_rs::pool::WsPool;
 use tg_ws_proxy_rs::proxy::handle_client;
@@ -110,6 +111,25 @@ fn old_check_and_pool_public_signatures_still_compile() {
     let config = Config::try_parse_from(["tg-ws-proxy", "--check"]).unwrap();
     let _check = run_check(&config);
     let _pool = WsPool::new(0, Duration::from_secs(55));
+}
+
+#[tokio::test]
+async fn old_pool_warmup_still_takes_a_plain_reference() {
+    let config = Config::try_parse_from(["tg-ws-proxy", "--pool-size", "0"]).unwrap();
+    let pool = WsPool::new(0, Duration::from_secs(55));
+    let by_ref: &WsPool = &pool;
+    by_ref.warmup(&config).await;
+}
+
+#[test]
+fn old_faketls_client_hello_fields_still_compile() {
+    // A struct literal names every field: a new public field breaks it.
+    let _hello = FakeTlsClientHello {
+        random: [0; TLS_DIGEST_LEN],
+        session_id: Vec::new(),
+        cipher_suite: [0x13, 0x01],
+        hostname: None,
+    };
 }
 
 #[tokio::test]

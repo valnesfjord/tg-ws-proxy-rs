@@ -420,6 +420,7 @@ impl Inbound for Socks5 {
         mut stream: TcpStream,
         peer: SocketAddr,
         config: &Config,
+        _runtime: &crate::runtime::Runtime,
     ) -> Result<Session, Reject> {
         let (ip, mapped) = negotiate(&mut stream, config)
             .await

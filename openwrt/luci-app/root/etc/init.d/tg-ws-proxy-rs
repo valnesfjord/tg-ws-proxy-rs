@@ -321,6 +321,7 @@ start_service() {
 	append_bool_env cf_balance TG_CF_BALANCE 0
 	append_bool_env default_domains TG_DEFAULT_DOMAINS 0
 	append_bool_env no_outbound_proxy TG_NO_OUTBOUND_PROXY 0
+	append_bool_env pool_auto_renew TG_POOL_AUTO_RENEW 0
 
 	procd_set_param file "/etc/config/$CONFIG"
 	procd_set_param respawn 3600 5 5

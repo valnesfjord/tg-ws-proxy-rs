@@ -96,6 +96,11 @@ impl Session {
 pub(crate) struct ClientActivity(Arc<Mutex<Instant>>);
 
 impl ClientActivity {
+    /// A clock that starts now, for a connection that is not a [`Session`].
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
     pub(crate) fn record(&self) {
         *self.0.lock().unwrap() = Instant::now();
     }
@@ -132,6 +137,15 @@ pub(crate) enum Reject {
     /// The writer is held too: dropping a write half sends FIN, the very
     /// signal draining withholds.
     Drain(ClientReader, ClientWriter),
+    /// A FakeTLS hello that is not ours: relay the connection, starting with
+    /// `sent`, to the real site at `domain`, as an ordinary web server there
+    /// would answer.  Runs outside the handshake timeout.
+    Mask {
+        reader: OwnedReadHalf,
+        writer: OwnedWriteHalf,
+        sent: Vec<u8>,
+        domain: String,
+    },
 }
 
 /// One listener protocol.
@@ -147,6 +161,7 @@ pub(crate) trait Inbound: Send + Sync + 'static {
         stream: TcpStream,
         peer: SocketAddr,
         config: &Config,
+        runtime: &Runtime,
     ) -> impl Future<Output = Result<Session, Reject>> + Send;
 
     /// The links a user copies into a client to reach this listener at
@@ -188,18 +203,42 @@ pub(crate) async fn serve<I: Inbound>(
     let idle_timeout = Duration::from_secs(config.client_idle_timeout);
     // No arm awaits: the handshake's result, ciphers included, stays a
     // temporary of this statement instead of part of the session's state.
-    let rest = match tokio::time::timeout(timeout, inbound.handshake(stream, peer, &config)).await {
-        Ok(Ok(session)) => Either::Left(proxy::serve_session(peer, session, config, pool, runtime)),
-        Ok(Err(Reject::Drain(reader, writer))) => Either::Right(async move {
-            let _writer = writer;
-            reader.drain(idle_timeout).await;
-        }),
-        Ok(Err(Reject::Close)) => return,
-        Err(_) => {
-            debug!("[{}] {} handshake timeout", peer, I::NAME);
-            return;
-        }
-    };
+    let rest =
+        match tokio::time::timeout(timeout, inbound.handshake(stream, peer, &config, &runtime))
+            .await
+        {
+            Ok(Ok(session)) => {
+                Either::Left(proxy::serve_session(peer, session, config, pool, runtime))
+            }
+            Ok(Err(Reject::Drain(reader, writer))) => Either::Right(Either::Left(async move {
+                let _writer = writer;
+                reader.drain(idle_timeout).await;
+            })),
+            // Keep the optional masking relay out of every ordinary session's state.
+            Ok(Err(Reject::Mask {
+                reader,
+                writer,
+                sent,
+                domain,
+            })) => Either::Right(Either::Right(Box::pin(async move {
+                let outbound = runtime.outbound();
+                crate::faketls::faketls_mask(
+                    outbound,
+                    &domain,
+                    443,
+                    &sent,
+                    reader,
+                    writer,
+                    idle_timeout,
+                )
+                .await;
+            }))),
+            Ok(Err(Reject::Close)) => return,
+            Err(_) => {
+                debug!("[{}] {} handshake timeout", peer, I::NAME);
+                return;
+            }
+        };
     rest.await;
 }
 

@@ -1,4 +1,4 @@
-//! Shared per-process runtime state.
+//! Shared per-server runtime state.
 //!
 //! Holds what every connection needs: the outbound connector, shared HTTP/2
 //! media lanes, and the always-on domain-fronting SNI. The WebSocket pool and
@@ -6,12 +6,13 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, UdpSocket};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 
 use crate::config::{Config, default_dc_ip, websocket_dc};
+use crate::faketls::ReplayCache;
 use crate::outbound::OutboundConnector;
 
 const IPV6_ROUTE_TTL: Duration = Duration::from_secs(60);
@@ -28,6 +29,7 @@ impl Drop for AbortOnDrop {
 pub struct Runtime {
     pub(crate) h2: crate::cf_h2::Pool,
     outbound: OutboundConnector,
+    faketls_replays: OnceLock<Mutex<ReplayCache>>,
     ipv6_routes: Mutex<HashMap<Ipv6Addr, (Instant, bool)>>,
     /// Preferred Cloudflare edges from `--cf-ip`. Empty means DNS picks the
     /// anycast edge as usual.
@@ -51,6 +53,7 @@ impl Runtime {
         Self {
             h2: crate::cf_h2::Pool::default(),
             outbound,
+            faketls_replays: OnceLock::new(),
             ipv6_routes: Mutex::default(),
             cf_ips: Vec::new(),
             cf_fail_cooldown: Duration::from_secs(60),
@@ -86,6 +89,13 @@ impl Runtime {
 
     pub fn outbound(&self) -> &OutboundConnector {
         &self.outbound
+    }
+
+    // A restarted proxy in an embedder can have a different capacity.
+    // Domain list refreshes within the same server must retain replay history.
+    pub(crate) fn faketls_replays(&self, capacity: usize) -> &Mutex<ReplayCache> {
+        self.faketls_replays
+            .get_or_init(|| Mutex::new(ReplayCache::with_capacity(capacity)))
     }
 
     pub(crate) fn direct_dc_target<'a>(&self, config: &'a Config, dc: u32) -> Option<&'a str> {

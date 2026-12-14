@@ -15,10 +15,14 @@
 //!    (`\x17\x03\x03` + 2-byte big-endian length + payload).  Inside these
 //!    records, the standard MTProto obfuscation (AES-CTR) is used.
 
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tracing::debug;
 
 // ─── TLS protocol constants ─────────────────────────────────────────────────
 
@@ -220,6 +224,15 @@ pub fn sign_faketls_client_hello(record: &mut [u8], secret: &[u8]) {
 // ─── Inbound ClientHello validation / ServerHello construction ─────────────
 
 pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTlsClientHello> {
+    parse_faketls_client_hello_signed(record, secret).map(|(hello, _)| hello)
+}
+
+/// [`parse_faketls_client_hello`], plus the Unix time the client signed the
+/// hello at (the last four bytes of the digest XOR, little-endian).
+pub fn parse_faketls_client_hello_signed(
+    record: &[u8],
+    secret: &[u8],
+) -> Option<(FakeTlsClientHello, u32)> {
     if record.len() < 5 + 4 + TLS_CLIENT_RANDOM_OFFSET_IN_HANDSHAKE + TLS_DIGEST_LEN {
         return None;
     }
@@ -260,6 +273,7 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
     if xored[..28].iter().any(|&b| b != 0) {
         return None;
     }
+    let timestamp = u32::from_le_bytes([xored[28], xored[29], xored[30], xored[31]]);
 
     let body = &handshake[4..];
     if body.len() < 2 + 32 + 1 {
@@ -294,12 +308,15 @@ pub fn parse_faketls_client_hello(record: &[u8], secret: &[u8]) -> Option<FakeTl
 
     let hostname = parse_sni_extension(&body[p..p + extensions_len]);
 
-    Some(FakeTlsClientHello {
-        random: client_random,
-        session_id,
-        cipher_suite,
-        hostname,
-    })
+    Some((
+        FakeTlsClientHello {
+            random: client_random,
+            session_id,
+            cipher_suite,
+            hostname,
+        },
+        timestamp,
+    ))
 }
 
 /// Telegram clients list a GREASE value (RFC 8701, `0x?A?A`) first, and a real
@@ -588,3 +605,177 @@ pub async fn read_tls_appdata(
         }
     }
 }
+
+// ─── Inbound checks beyond the digest ───────────────────────────────────────
+
+/// Largest difference, in seconds, between a hello's signing time and ours.
+/// The same window as the official MTProxy: a client whose clock is off by
+/// more cannot connect, and a recorded hello stops working within minutes.
+pub const FAKETLS_TIME_TOLERANCE_SECS: u64 = 120;
+
+/// How long an accepted client random is remembered: past this, a replayed
+/// hello already fails the time window.
+const REPLAY_WINDOW: Duration = Duration::from_secs(2 * FAKETLS_TIME_TOLERANCE_SECS + 1);
+
+/// Default bound on remembered randoms (`--faketls-replay-cache-size`), so a
+/// flood cannot grow memory without limit; the oldest are forgotten first,
+/// before their 241 s are up.
+pub const DEFAULT_REPLAY_CACHE_SIZE: usize = 4096;
+
+/// Whether a hello signed at `timestamp` is fresh at Unix time `now`.
+pub fn faketls_timestamp_fresh(timestamp: u32, now: u64) -> bool {
+    now.abs_diff(u64::from(timestamp)) <= FAKETLS_TIME_TOLERANCE_SECS
+}
+
+/// Client randoms of accepted hellos. A second hello with the same random is
+/// a replay: an observer re-sending a recorded hello to learn whether this
+/// is a proxy.
+pub struct ReplayCache {
+    seen: HashMap<[u8; TLS_DIGEST_LEN], Instant>,
+    order: VecDeque<([u8; TLS_DIGEST_LEN], Instant)>,
+    capacity: usize,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_REPLAY_CACHE_SIZE)
+    }
+}
+
+impl ReplayCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Records `random` and returns true the first time it is seen within
+    /// the window; false for a repeat.
+    pub fn first_seen(&mut self, random: [u8; TLS_DIGEST_LEN], now: Instant) -> bool {
+        while let Some(&(key, expires)) = self.order.front() {
+            if expires > now {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&key) == Some(&expires) {
+                self.seen.remove(&key);
+            }
+        }
+        if self.seen.is_empty() && self.seen.capacity() > 0 {
+            // Everything expired: give the memory of the last burst back.
+            self.seen = HashMap::new();
+            self.order = VecDeque::new();
+        }
+        if self.seen.contains_key(&random) {
+            return false;
+        }
+        while self.seen.len() >= self.capacity {
+            let Some((key, expires)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&key) == Some(&expires) {
+                self.seen.remove(&key);
+            }
+        }
+        let expires = now + REPLAY_WINDOW;
+        self.seen.insert(random, expires);
+        self.order.push_back((random, expires));
+        true
+    }
+}
+
+/// Hand a connection that is not ours to the real site behind the FakeTLS
+/// domain, replaying what the client already sent, so a prober sees that
+/// site's answer instead of a proxy that hangs up.
+///
+/// The relay ends, and frees the connection's slot, when:
+/// - the site closes or fails: whatever the client still has open, there is
+///   nothing left to tell it;
+/// - the client fails;
+/// - neither side has sent anything for `idle_timeout` (0 disables this,
+///   as for `--client-idle-timeout`).
+///
+/// When the client only closes its sending side, the site is told so and may
+/// still finish its answer.
+pub async fn faketls_mask<R, W>(
+    outbound: &crate::outbound::OutboundConnector,
+    domain: &str,
+    port: u16,
+    sent: &[u8],
+    mut reader: R,
+    mut writer: W,
+    idle_timeout: Duration,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let upstream = match outbound.connect(domain, port, MASK_CONNECT_TIMEOUT).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!("FakeTLS masking site {domain} unreachable: {error}");
+            return;
+        }
+    };
+    let (mut up_reader, mut up_writer) = upstream.into_split();
+    if up_writer.write_all(sent).await.is_err() {
+        return;
+    }
+    let activity = crate::inbound::ClientActivity::new();
+    let to_site = async {
+        if mask_copy(&mut reader, &mut up_writer, &activity)
+            .await
+            .is_ok()
+        {
+            // The client is done sending; let the site finish its answer.
+            let _ = up_writer.shutdown().await;
+            std::future::pending::<()>().await;
+        }
+    };
+    let to_client = async {
+        let _ = mask_copy(&mut up_reader, &mut writer, &activity).await;
+        let _ = writer.shutdown().await;
+    };
+    let idle = async {
+        if idle_timeout.is_zero() {
+            std::future::pending::<()>().await;
+        }
+        activity.wait_for_idle(idle_timeout).await;
+        debug!(
+            "FakeTLS masking to {domain} closed after {}s of inactivity",
+            idle_timeout.as_secs()
+        );
+    };
+    tokio::select! {
+        () = to_client => {}
+        () = to_site => {}
+        () = idle => {}
+    }
+}
+
+/// Copy until EOF (`Ok`) or an error, recording every read and write.
+async fn mask_copy<R, W>(
+    from: &mut R,
+    to: &mut W,
+    activity: &crate::inbound::ClientActivity,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; MASK_BUFFER];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        activity.record();
+        to.write_all(&buf[..n]).await?;
+        to.flush().await?;
+        activity.record();
+    }
+}
+
+const MASK_BUFFER: usize = 16 * 1024;
+const MASK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

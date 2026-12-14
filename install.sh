@@ -811,6 +811,7 @@ rollback() {
 		/etc/capabilities/tg-ws-proxy-rs-mark-bind.json \
 		/etc/capabilities/tg-ws-proxy-rs-transparent.json \
 		/etc/capabilities/tg-ws-proxy-rs-transparent-bind.json \
+		/lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs \
 		/usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/ucitrack/luci-app-tg-ws-proxy-rs.json \
@@ -1450,6 +1451,7 @@ main() {
 		/etc/capabilities/tg-ws-proxy-rs-transparent.json \
 		/etc/capabilities/tg-ws-proxy-rs-transparent-bind.json \
 		/etc/config/tg-ws-proxy-rs \
+		/lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs \
 		/usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json \
 		/usr/share/ucitrack/luci-app-tg-ws-proxy-rs.json \

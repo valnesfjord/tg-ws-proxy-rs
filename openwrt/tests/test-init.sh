@@ -138,6 +138,7 @@ CFG[main.listen_faketls_domain]=www.google.com
 CFG[main.outbound_proxy]=socks5h://127.0.0.1:5330
 CFG[main.log_level]=trace
 CFG[main.cf_priority]=1
+CFG[main.pool_auto_renew]=1
 LISTS[main.dc_ip]=$'2:149.154.167.220\n4:149.154.167.220'
 LISTS[main.cf_domain]=$'one.example\ntwo.example'
 LISTS[main.cf_worker_domain]=$'worker-one.example\nworker-two.example'
@@ -159,6 +160,7 @@ for expected in \
     'TG_CF_WORKER_DOMAIN=worker-one.example,worker-two.example' \
     'RUST_LOG=warn,tg_ws_proxy=trace,tg_ws_proxy_rs=trace' \
     'TG_CF_PRIORITY=true' \
+    'TG_POOL_AUTO_RENEW=true' \
     'TG_CF_DOMAIN=one.example,two.example'; do
     has_env "$expected" || { printf 'FAIL: missing env %s\n' "$expected" >&2; exit 1; }
 done
@@ -286,6 +288,7 @@ CFG[main.socks_host]=not-an-ip
 LISTS[main.socks_dc]='invalid'
 start_service
 has_env 'TG_SOCKS_ENABLED=false' || { printf 'FAIL: SOCKS not disabled by default\n' >&2; exit 1; }
+has_env 'TG_POOL_AUTO_RENEW=false' || { printf 'FAIL: pool auto-renewal not off by default\n' >&2; exit 1; }
 if has_env 'TG_SOCKS_HOST=not-an-ip' || has_env 'TG_SOCKS_DC=invalid'; then
     printf 'FAIL: disabled SOCKS passed stale configuration\n' >&2; exit 1
 fi

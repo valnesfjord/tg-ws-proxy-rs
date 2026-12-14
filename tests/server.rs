@@ -22,6 +22,67 @@ fn test_config(port: u16) -> Config {
 }
 
 #[tokio::test]
+async fn faketls_replay_history_and_capacity_belong_to_one_server() {
+    use tg_ws_proxy_rs::faketls::{
+        build_faketls_client_hello, drain_faketls_server_hello, sign_faketls_client_hello,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let domain = "example.com";
+    let config = Config::try_parse_from([
+        "test",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--pool-size",
+        "0",
+        "--listen-faketls-domain",
+        domain,
+        "--secret",
+        "00112233445566778899aabbccddeeff",
+    ])
+    .unwrap()
+    .with_defaults();
+    let signed = || {
+        let mut hello = build_faketls_client_hello(domain);
+        sign_faketls_client_hello(&mut hello, &config.secret_bytes());
+        hello
+    };
+    let (a, b) = (signed(), signed());
+
+    // Reuse the same signed records across a restart in one process.
+    for capacity in [2, 1] {
+        let mut config = config.clone();
+        config.faketls_replay_cache_size = capacity;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (ready, address) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server::run_with_listen(
+            config,
+            async { stopped.await.unwrap() },
+            move |info| ready.send(info.addr).unwrap(),
+        ));
+        let addr = tokio::time::timeout(Duration::from_secs(5), address)
+            .await
+            .unwrap()
+            .unwrap();
+        for (hello, accepted) in [(&a, true), (&a, false), (&b, true), (&a, capacity == 1)] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(hello).await.unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(3),
+                drain_faketls_server_hello(&mut client),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply, accepted, "cache capacity {capacity}");
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn run_binds_then_stops_on_shutdown() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let (listen_tx, listen_rx) = tokio::sync::oneshot::channel();
