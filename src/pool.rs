@@ -16,10 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -137,6 +137,9 @@ pub struct WsPool {
     /// (a single HashSet insert/remove) and never holds the lock across an
     /// await point, which enables a simple Drop-based cleanup guard.
     refilling: StdMutex<HashSet<PoolKey>>,
+    /// Buckets with a renewal timer asleep, so a bucket that is filled again
+    /// and again (by warmup, by refills after hits) still has one timer.
+    renewing: StdMutex<HashSet<PoolKey>>,
     #[cfg(test)]
     refill_task_spawns: AtomicUsize,
     #[cfg(test)]
@@ -176,6 +179,7 @@ impl WsPool {
             cf_idle: Mutex::new(HashMap::new()),
             cf_refilling: StdMutex::new(HashSet::new()),
             refilling: StdMutex::new(HashSet::new()),
+            renewing: StdMutex::new(HashSet::new()),
             #[cfg(test)]
             refill_task_spawns: AtomicUsize::new(0),
             #[cfg(test)]
@@ -436,6 +440,11 @@ impl WsPool {
     /// going cold one idle minute after the last hit.  Without it the first
     /// client after a quiet spell pays the whole TLS + WebSocket handshake,
     /// which on a filtered network can take seconds.
+    ///
+    /// A bucket has at most one timer asleep: while one is pending, further
+    /// calls for the same `(dc, is_media)` do nothing.  The timer holds only a
+    /// [`Weak`] reference, so it does not keep a stopped proxy's pool alive;
+    /// if the pool is gone when it wakes, it ends without dialling.
     fn schedule_renewal(
         self: &Arc<Self>,
         dc: u32,
@@ -443,16 +452,23 @@ impl WsPool {
         target_ip: &str,
         skip_tls: bool,
     ) {
-        if self.pool_size == 0 {
+        let key = (dc, is_media);
+        if self.pool_size == 0 || !self.renewing.lock().unwrap().insert(key) {
             return;
         }
-        let pool = Arc::clone(self);
+        let pool: Weak<Self> = Arc::downgrade(self);
         let target_ip = target_ip.to_string();
         let delay = self.max_age + RENEW_AFTER_EXPIRY;
         #[cfg(test)]
         self.renewal_spawns.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            let Some(pool) = pool.upgrade() else {
+                return;
+            };
+            // Free the slot first: a successful refill schedules the next
+            // renewal for this bucket.
+            pool.renewing.lock().unwrap().remove(&key);
             pool.schedule_refill(dc, is_media, &target_ip, skip_tls);
         });
     }

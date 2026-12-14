@@ -46,6 +46,50 @@ async fn a_warm_bucket_is_refilled_once_its_connections_expire() {
     // max_age (50 ms) + RENEW_AFTER_EXPIRY (1 s), with a margin.
     tokio::time::sleep(Duration::from_millis(1_300)).await;
     assert_eq!(pool.refill_task_spawns.load(Ordering::Relaxed), 1);
+    // The timer gave its slot back, so the bucket can be renewed again.
+    assert!(pool.renewing.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_renewal_timer_does_not_keep_the_pool_alive() {
+    let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
+    let weak = Arc::downgrade(&pool);
+
+    pool.schedule_renewal(2, false, "203.0.113.10", false);
+    assert_eq!(pool.renewal_spawns.load(Ordering::Relaxed), 1);
+    // Let the timer task start and go to sleep.
+    tokio::task::yield_now().await;
+
+    drop(pool);
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn a_renewal_timer_ends_without_dialling_once_the_pool_is_gone() {
+    let pool = Arc::new(WsPool::new(4, Duration::from_millis(50)));
+    let weak = Arc::downgrade(&pool);
+    pool.schedule_renewal(2, false, "203.0.113.10", false);
+    drop(pool);
+
+    // Past the timer's wake-up: nothing has brought the pool back.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn repeated_renewals_of_one_bucket_keep_one_timer() {
+    let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
+
+    for _ in 0..1_000 {
+        pool.schedule_renewal(2, false, "203.0.113.10", false);
+    }
+    assert_eq!(pool.renewal_spawns.load(Ordering::Relaxed), 1);
+
+    // Another bucket, or the media bucket of the same DC, has its own timer.
+    pool.schedule_renewal(2, true, "203.0.113.10", false);
+    pool.schedule_renewal(4, false, "203.0.113.20", false);
+    assert_eq!(pool.renewal_spawns.load(Ordering::Relaxed), 3);
+    assert_eq!(pool.renewing.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
