@@ -540,11 +540,14 @@ pub async fn run_with_listen(
     });
 
     // ── Connection pool warm-up ───────────────────────────────────────────
-    let pool = Arc::new(WsPool::with_runtime(
-        config.pool_size,
-        Duration::from_secs(config.pool_max_age),
-        Arc::clone(&runtime),
-    ));
+    let pool = Arc::new(
+        WsPool::with_runtime(
+            config.pool_size,
+            Duration::from_secs(config.pool_max_age),
+            Arc::clone(&runtime),
+        )
+        .with_auto_renew(config.pool_auto_renew),
+    );
     // Shared for the rest of the process: every connection reads the same
     // settings, so they are behind one `Arc` instead of a per-connection clone.
     let config = Arc::new(config);
@@ -576,7 +579,7 @@ pub async fn run_with_listen(
         let pool_clone = pool.clone();
         let config_clone = Arc::clone(&config);
         tokio::spawn(async move {
-            pool_clone.warmup(&config_clone).await;
+            pool_clone.warmup_and_renew(&config_clone).await;
         });
     }
 

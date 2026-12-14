@@ -29,6 +29,7 @@ config tg-ws-proxy-rs 'main'
 
 	option pool_size '4'
 	option pool_max_age '55'
+	option pool_auto_renew '0'
 	option buf_kb '256'
 	option max_connections ''
 	option ws_connect_timeout '10'

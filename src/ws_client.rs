@@ -431,7 +431,9 @@ async fn connect_ws_with_path(
             tls_handshake_and_upgrade(tcp, request, skip_tls_verify, sni_override).await
         }
     };
-    let result = tokio::time::timeout(timeout, upgrade).await;
+    // A TLS upgrade carries much more state than a pending TCP dial. Keep
+    // it out of the fallback ladder until there is a socket to upgrade.
+    let result = tokio::time::timeout(timeout, Box::pin(upgrade)).await;
 
     match result {
         Ok(Ok((ws, response))) => {

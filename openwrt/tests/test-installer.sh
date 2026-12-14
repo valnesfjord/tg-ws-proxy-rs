@@ -198,6 +198,7 @@ rm -f "$INIT_ROLLBACK_MARKER"
         /etc/capabilities/tg-ws-proxy-rs.json
         /etc/capabilities/tg-ws-proxy-rs-mark.json
         /etc/capabilities/tg-ws-proxy-rs-mark-bind.json
+        /lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs
         /usr/share/luci/menu.d/luci-app-tg-ws-proxy-rs.json
         /usr/share/rpcd/acl.d/luci-app-tg-ws-proxy-rs.json
         /usr/share/ucitrack/luci-app-tg-ws-proxy-rs.json
@@ -223,10 +224,13 @@ rm -f "$INIT_ROLLBACK_MARKER"
             printf 'FAIL: rollback did not restore %s\n' "$file" >&2; exit 1
         }
     done
-    rm -f "$BACKUP_DIR/etc/capabilities/tg-ws-proxy-rs.json"
+    rm -f "$BACKUP_DIR/etc/capabilities/tg-ws-proxy-rs.json" "$BACKUP_DIR/lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs"
     rollback >/dev/null
     [[ ! -e "$fake_root/etc/capabilities/tg-ws-proxy-rs.json" ]] || {
         printf 'FAIL: rollback retained a capability profile absent from the previous install\n' >&2; exit 1
+    }
+    [[ ! -e "$fake_root/lib/upgrade/keep.d/luci-app-tg-ws-proxy-rs" ]] || {
+        printf 'FAIL: rollback retained a new sysupgrade list\n' >&2; exit 1
     }
     OLD_LUCI_PACKAGE=0
     remove_luci_package() { rm -f "$fake_root/etc/config/tg-ws-proxy-rs"; }

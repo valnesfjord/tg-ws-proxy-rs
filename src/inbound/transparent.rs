@@ -40,6 +40,7 @@ impl Inbound for Transparent {
         mut stream: TcpStream,
         peer: SocketAddr,
         config: &Config,
+        _runtime: &crate::runtime::Runtime,
     ) -> Result<Session, Reject> {
         let destination = stream.local_addr().map_err(|_| Reject::Close)?;
         let ip = destination.ip();

@@ -1,6 +1,11 @@
 # Cargo configuration for cross-compilation targets.
 # Uncomment and adapt the relevant section for your target platform.
 
+# aes 0.8 needs this opt-in for runtime dispatch on ARM64. Keep the software
+# backend for CPUs without the crypto extensions (no target-feature=+aes).
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android", target_os = "macos")))']
+rustflags = ["--cfg", "aes_armv8"]
+
 # Panic locations retain source paths after stripping. These are the fixed
 # Android release-builder roots; unmatched prefixes are harmless locally.
 [target.'cfg(target_os = "android")']

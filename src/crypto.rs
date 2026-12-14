@@ -293,7 +293,8 @@ pub fn generate_client_handshake(
 
         // Obtain the full keystream by encrypting a zero buffer.
         let mut keystream = [0u8; HANDSHAKE_LEN];
-        make_cipher(&key, iv).apply_keystream(&mut keystream);
+        let mut enc = make_cipher(&key, iv);
+        enc.apply_keystream(&mut keystream);
 
         // Embed proto_tag and dc_idx at positions [56..64] by XOR-ing with the
         // keystream so the upstream proxy sees the correct values after decryption.
@@ -307,26 +308,11 @@ pub fn generate_client_handshake(
         // handshake[62..64] stays as the original random raw bytes — these two
         // padding bytes are not interpreted by the upstream proxy and can be arbitrary.
 
-        // Build enc cipher (what we use to encrypt data sent to upstream).
-        // This mirrors the upstream's clt_dec cipher: same key/IV, fast-forwarded 64 bytes.
-        let enc_key = {
-            let mut h = Sha256::new();
-            h.update(&handshake[SKIP_LEN..SKIP_LEN + PREKEY_LEN]);
-            h.update(secret);
-            h.finalize()
-        };
-        let enc_iv = &handshake[SKIP_LEN + PREKEY_LEN..SKIP_LEN + PREKEY_LEN + IV_LEN];
-        let mut enc = make_cipher(&enc_key, enc_iv);
-        let mut dummy = [0u8; HANDSHAKE_LEN];
-        enc.apply_keystream(&mut dummy); // fast-forward past the handshake bytes
-
-        // Build dec cipher (what we use to decrypt data from upstream).
-        // This mirrors the upstream's clt_enc cipher: reversed prekey+IV, not fast-forwarded.
-        let reversed: Vec<u8> = handshake[SKIP_LEN..SKIP_LEN + PREKEY_LEN + IV_LEN]
-            .iter()
-            .rev()
-            .copied()
-            .collect();
+        // The sender already consumed the 64-byte handshake keystream.
+        // Replies use the reversed prekey and IV starting at byte zero.
+        let mut reversed = [0; PREKEY_LEN + IV_LEN];
+        reversed.copy_from_slice(&raw[SKIP_LEN..SKIP_LEN + PREKEY_LEN + IV_LEN]);
+        reversed.reverse();
         let dec_key = {
             let mut h = Sha256::new();
             h.update(&reversed[..PREKEY_LEN]);

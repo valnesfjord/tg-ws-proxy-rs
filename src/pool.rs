@@ -16,10 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -49,6 +49,8 @@ const CF_POOL_MAX: usize = 1;
 /// `--pool-size` fan out into an equally large TCP/TLS handshake burst.
 const POOL_CONNECT_CONCURRENCY: usize = 2;
 const WARMUP_BUCKET_CONCURRENCY: usize = 2;
+/// How long after its connections expire a warm bucket is renewed.
+const RENEW_AFTER_EXPIRY: Duration = Duration::from_secs(1);
 
 /// Which Cloudflare tier a pooled connection belongs to.  Pooled separately
 /// because the two are not interchangeable at the far end: a Worker is a raw
@@ -115,8 +117,22 @@ impl CfTarget {
 
 type CfKey = (CfTier, u32, bool);
 type PoolKey = (u32, bool);
-type Bucket = Vec<PoolEntry>;
-type PoolMap = HashMap<PoolKey, Bucket>;
+
+#[derive(Default)]
+struct Bucket {
+    entries: Vec<PoolEntry>,
+    // A hit during a dial can see a different IPv6 route to the same DC.
+    // Keep only the latest request, including a veto during cooldown.
+    refill: Option<DirectTarget>,
+}
+
+#[derive(Clone)]
+struct DirectTarget {
+    ip: String,
+    skip_tls: bool,
+}
+
+type Reservations<K> = Arc<StdMutex<HashSet<K>>>;
 
 pub struct WsPool {
     pool_size: usize,
@@ -124,9 +140,9 @@ pub struct WsPool {
     /// discarded on next use rather than handed to a client.
     max_age: Duration,
     runtime: Arc<Runtime>,
-    idle: Mutex<PoolMap>,
+    idle: Mutex<HashMap<PoolKey, Bucket>>,
     cf_idle: Mutex<HashMap<CfKey, Vec<CfEntry>>>,
-    cf_refilling: StdMutex<HashSet<CfKey>>,
+    cf_refilling: Reservations<CfKey>,
     /// Tracks which (dc, is_media) buckets currently have a refill in flight.
     /// Prevents a stampede of concurrent refill tasks when many clients arrive
     /// simultaneously by reserving a bucket before spawning its refill task.
@@ -134,21 +150,33 @@ pub struct WsPool {
     /// Uses a standard (non-async) mutex because the critical section is tiny
     /// (a single HashSet insert/remove) and never holds the lock across an
     /// await point, which enables a simple Drop-based cleanup guard.
-    refilling: StdMutex<HashSet<PoolKey>>,
+    refilling: Reservations<PoolKey>,
+    auto_renew: bool,
+    renewing: Reservations<PoolKey>,
     #[cfg(test)]
     refill_task_spawns: AtomicUsize,
     #[cfg(test)]
     cf_refill_task_spawns: AtomicUsize,
+    #[cfg(test)]
+    renewal_spawns: AtomicUsize,
 }
 
-/// RAII guard that removes a bucket key from a `refilling` set when dropped,
-/// guaranteeing cleanup even on early returns or panics.
-struct RefillGuard<'a, K: Eq + Hash> {
-    set: &'a StdMutex<HashSet<K>>,
+/// Reserve before spawning so shutdown also releases never-polled tasks.
+struct RefillGuard<K: Eq + Hash> {
+    set: Reservations<K>,
     key: K,
 }
 
-impl<K: Eq + Hash> Drop for RefillGuard<'_, K> {
+impl<K: Eq + Hash + Copy> RefillGuard<K> {
+    fn reserve(set: &Reservations<K>, key: K) -> Option<Self> {
+        set.lock().unwrap().insert(key).then(|| Self {
+            set: Arc::clone(set),
+            key,
+        })
+    }
+}
+
+impl<K: Eq + Hash> Drop for RefillGuard<K> {
     fn drop(&mut self) {
         self.set.lock().unwrap().remove(&self.key);
     }
@@ -170,13 +198,23 @@ impl WsPool {
             runtime,
             idle: Mutex::new(HashMap::new()),
             cf_idle: Mutex::new(HashMap::new()),
-            cf_refilling: StdMutex::new(HashSet::new()),
-            refilling: StdMutex::new(HashSet::new()),
+            cf_refilling: Reservations::default(),
+            refilling: Reservations::default(),
+            auto_renew: false,
+            renewing: Reservations::default(),
             #[cfg(test)]
             refill_task_spawns: AtomicUsize::new(0),
             #[cfg(test)]
             cf_refill_task_spawns: AtomicUsize::new(0),
+            #[cfg(test)]
+            renewal_spawns: AtomicUsize::new(0),
         }
+    }
+
+    /// Renew warm buckets on a timer (`--pool-auto-renew`); off by default.
+    pub(crate) fn with_auto_renew(mut self, enabled: bool) -> Self {
+        self.auto_renew = enabled;
+        self
     }
 
     pub(crate) fn runtime(&self) -> &Arc<Runtime> {
@@ -207,12 +245,27 @@ impl WsPool {
         skip_tls_verify: bool,
         allow_refill: bool,
     ) -> Option<TgWsStream> {
+        if self.pool_size == 0 {
+            return None;
+        }
         let now = Instant::now();
         let mut lock = self.idle.lock().await;
         let bucket = lock.entry((dc, is_media)).or_default();
+        if !allow_refill {
+            bucket.refill = None;
+        } else if bucket
+            .refill
+            .as_ref()
+            .is_none_or(|target| target.ip != target_ip || target.skip_tls != skip_tls_verify)
+        {
+            bucket.refill = Some(DirectTarget {
+                ip: target_ip.to_owned(),
+                skip_tls: skip_tls_verify,
+            });
+        }
 
         // Drain from the back (LIFO) so the freshest connections are used first.
-        while let Some(mut entry) = bucket.pop() {
+        while let Some(mut entry) = bucket.entries.pop() {
             if now.saturating_duration_since(entry.created) > self.max_age {
                 // Entry is stale; drop it (close happens on drop via tungstenite).
                 continue;
@@ -232,7 +285,7 @@ impl WsPool {
                 continue;
             }
 
-            let remaining = bucket.len();
+            let remaining = bucket.entries.len();
             drop(lock);
 
             debug!(
@@ -244,7 +297,7 @@ impl WsPool {
 
             // Schedule a background task to refill the bucket.
             if allow_refill {
-                self.schedule_refill(dc, is_media, target_ip, skip_tls_verify);
+                self.schedule_refill((dc, is_media));
             }
 
             return Some(entry.ws);
@@ -254,7 +307,7 @@ impl WsPool {
         drop(lock);
 
         if allow_refill {
-            self.schedule_refill(dc, is_media, target_ip, skip_tls_verify);
+            self.schedule_refill((dc, is_media));
         }
 
         None
@@ -341,21 +394,29 @@ impl WsPool {
             return;
         }
 
-        let key = target.key();
-        if !self.reserve_cf_refill(key) {
+        let Some(guard) = RefillGuard::reserve(&self.cf_refilling, target.key()) else {
             return;
-        }
+        };
 
         let pool = Arc::clone(self);
         #[cfg(test)]
         self.cf_refill_task_spawns.fetch_add(1, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            pool.cf_refill_reserved(target, proxy_order).await;
+            pool.cf_refill_reserved(guard, target, proxy_order).await;
         });
     }
 
-    /// Warm up the pool for all configured DCs on startup.
+    pub(crate) async fn warmup_and_renew(self: &Arc<Self>, config: &Config) {
+        self.warmup(config).await;
+        if self.auto_renew {
+            for (&key, bucket) in self.idle.lock().await.iter() {
+                self.renew_from_bucket(key, bucket);
+            }
+        }
+    }
+
+    /// Warm up the pool for all configured DCs without scheduling timers.
     pub async fn warmup(&self, config: &Config) {
         let dc_redirects = self.runtime.direct_dc_redirects(config);
         let skip_tls = config.skip_tls_verify;
@@ -382,13 +443,23 @@ impl WsPool {
                 let connections = self
                     .connect_batch(&ip, dc, is_media, skip_tls, pool_size)
                     .await;
-                (dc, is_media, connections)
+                (dc, ip, is_media, connections)
             })
             .buffer_unordered(WARMUP_BUCKET_CONCURRENCY);
 
-        while let Some((dc, is_media, new_conns)) = batches.next().await {
+        while let Some((dc, ip, is_media, new_conns)) = batches.next().await {
+            if new_conns.is_empty() {
+                continue;
+            }
             let mut lock = self.idle.lock().await;
-            let bucket = lock.entry((dc, is_media)).or_default();
+            // Never overwrite a route or veto from a hit during warmup.
+            let bucket = &mut lock
+                .entry((dc, is_media))
+                .or_insert_with(|| Bucket {
+                    refill: self.auto_renew.then_some(DirectTarget { ip, skip_tls }),
+                    ..Bucket::default()
+                })
+                .entries;
 
             // A foreground request can finish refilling this bucket while
             // the startup dials are pending.
@@ -406,86 +477,137 @@ impl WsPool {
 
     // ── Internal ─────────────────────────────────────────────────────────
 
-    fn schedule_refill(self: &Arc<Self>, dc: u32, is_media: bool, target_ip: &str, skip_tls: bool) {
-        if self.pool_size == 0 || !self.reserve_refill((dc, is_media)) {
+    fn schedule_refill(self: &Arc<Self>, key: PoolKey) {
+        let Some(guard) = RefillGuard::reserve(&self.refilling, key) else {
             return;
-        }
+        };
 
         let pool = Arc::clone(self);
-        let target_ip = target_ip.to_string();
         #[cfg(test)]
         self.refill_task_spawns.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            pool.refill_reserved(dc, is_media, target_ip, skip_tls)
-                .await;
+            pool.refill_reserved(guard).await;
         });
     }
 
-    fn reserve_refill(&self, key: PoolKey) -> bool {
-        self.refilling.lock().unwrap().insert(key)
+    fn renew_from_bucket(self: &Arc<Self>, key: PoolKey, bucket: &Bucket) {
+        if self.auto_renew
+            && bucket.refill.is_some()
+            && let Some(oldest) = bucket.entries.first()
+            && let Some(at) = oldest
+                .created
+                .checked_add(self.max_age)
+                .and_then(|expiry| expiry.checked_add(RENEW_AFTER_EXPIRY))
+        {
+            self.schedule_renewal_at(key, at);
+        }
     }
 
-    fn reserve_cf_refill(&self, key: CfKey) -> bool {
-        self.cf_refilling.lock().unwrap().insert(key)
-    }
-
-    async fn refill_reserved(&self, dc: u32, is_media: bool, target_ip: String, skip_tls: bool) {
-        // The guard removes the key from `refilling` when it goes out of scope,
-        // covering all exit paths (normal return, early return, or panic).
-        let _guard = RefillGuard {
-            set: &self.refilling,
-            key: (dc, is_media),
+    // One timer per bucket. A replacement is always newer, so an old timer
+    // can wake early, in which case even a full bucket needs a new timer.
+    // Keep neither the pool nor a possibly obsolete route alive while asleep.
+    fn schedule_renewal_at(self: &Arc<Self>, key: PoolKey, at: Instant) {
+        if !self.auto_renew || self.pool_size == 0 {
+            return;
+        }
+        let Some(guard) = RefillGuard::reserve(&self.renewing, key) else {
+            return;
         };
-
-        let needed = {
-            let lock = self.idle.lock().await;
-
-            let current = lock.get(&(dc, is_media)).map_or(0, |b| b.len());
-            if current >= self.pool_size {
-                return;
+        let pool: Weak<Self> = Arc::downgrade(self);
+        #[cfg(test)]
+        self.renewal_spawns.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            drop(guard);
+            if let Some(pool) = pool.upgrade() {
+                pool.schedule_refill(key);
             }
+        });
+    }
 
-            self.pool_size - current
-        };
+    async fn refill_reserved(self: &Arc<Self>, guard: RefillGuard<PoolKey>) {
+        let key = guard.key;
+        let (dc, is_media) = key;
+        let mut idle = self.idle.lock().await;
+        // Snapshot expiry once. With a short max_age, chasing connections
+        // that expire during the dial could make one renewal loop forever.
+        if self.auto_renew
+            && let Some(bucket) = idle.get_mut(&key)
+        {
+            let now = Instant::now();
+            bucket
+                .entries
+                .retain(|entry| now.saturating_duration_since(entry.created) <= self.max_age);
+        }
+        while let Some(bucket) = idle.get_mut(&key) {
+            let needed = self.pool_size.saturating_sub(bucket.entries.len());
+            if needed == 0 {
+                break;
+            }
+            let target = if self.auto_renew {
+                bucket.refill.clone()
+            } else {
+                bucket.refill.take()
+            };
+            let Some(target) = target else {
+                break;
+            };
+            // Another DC sharing this address may have timed out since get().
+            if !crate::proxy::direct_refill_allowed(&target.ip) {
+                break;
+            }
+            drop(idle);
 
-        let new_conns = self
-            .connect_batch(&target_ip, dc, is_media, skip_tls, needed)
-            .await;
-        if !new_conns.is_empty() {
-            let mut lock = self.idle.lock().await;
-            let bucket = lock.entry((dc, is_media)).or_default();
-
-            // Re-check available space; another path (e.g. warmup) may have
-            // filled the bucket while we were connecting.  Drop any surplus
-            // connections so their FDs are closed immediately.
-            let can_add = self.pool_size.saturating_sub(bucket.len());
-            for ws in new_conns.into_iter().take(can_add) {
-                bucket.push(PoolEntry {
+            let new_conns = self
+                .connect_batch(&target.ip, dc, is_media, target.skip_tls, needed)
+                .await;
+            let failed = new_conns.len() < needed;
+            idle = self.idle.lock().await;
+            // EMFILE recovery may have discarded the bucket during the dial.
+            let Some(bucket) = idle.get_mut(&key) else {
+                break;
+            };
+            let room = self.pool_size.saturating_sub(bucket.entries.len());
+            for ws in new_conns.into_iter().take(room) {
+                bucket.entries.push(PoolEntry {
                     ws,
                     created: Instant::now(),
                 });
             }
-
             debug!(
                 "pool refilled DC{}{}: {} ready",
                 dc,
                 media_tag(is_media),
-                lock.get(&(dc, is_media)).map_or(0, |b| b.len())
+                bucket.entries.len()
             );
+            // Never retry a failed batch in the background.
+            if failed {
+                break;
+            }
+        }
+        // Release the reservation before another hit can take the idle lock.
+        drop(guard);
+        if self.auto_renew
+            && let Some(bucket) = idle.get(&key)
+        {
+            self.renew_from_bucket(key, bucket);
         }
     }
 
-    async fn cf_refill_reserved(&self, target: CfTarget, proxy_order: Option<Arc<[String]>>) {
-        let key = target.key();
-        let _guard = RefillGuard {
-            set: &self.cf_refilling,
-            key,
-        };
-
+    async fn cf_refill_reserved(
+        &self,
+        guard: RefillGuard<CfKey>,
+        target: CfTarget,
+        proxy_order: Option<Arc<[String]>>,
+    ) {
+        let key = guard.key;
         let budget = CF_POOL_MAX.min(self.pool_size);
-        if self.cf_idle.lock().await.get(&key).map_or(0, Vec::len) >= budget {
+        let idle = self.cf_idle.lock().await;
+        if idle.get(&key).map_or(0, Vec::len) >= budget {
+            drop(guard);
             return;
         }
+        drop(idle);
 
         let Some(ws) = self.cf_connect_one(&target).await else {
             return;
@@ -515,6 +637,7 @@ impl WsPool {
                 disable_tls: target.disable_tls,
             });
         }
+        drop(guard);
     }
 
     /// Re-open one connection of `target`'s tier through the domain that last

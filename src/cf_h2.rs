@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 use crate::crypto::{AesCtr256, ProtoTag};
-use crate::inbound::{CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter};
+use crate::inbound::{ClientReader, ClientWriter};
 use crate::runtime::Runtime;
 use crate::ws_client::{cf_ip_start, no_verify_rustls_config, verifying_rustls_config};
 
@@ -394,7 +394,7 @@ impl PacketReader {
         let mut written = 0;
         while written < dst.len() {
             if self.offset == self.filled {
-                self.filled = self.reader.read(&mut self.buffer).await?;
+                self.filled = self.reader.read_relay(&mut self.buffer).await?;
                 self.offset = 0;
                 if self.filled == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -501,9 +501,9 @@ pub(crate) async fn bridge(
     let upload_lane = lane.clone();
     let upload = async move {
         let mut reader = PacketReader {
+            buffer: reader.relay_buffer(),
             reader,
             cipher: dec,
-            buffer: vec![0; CLIENT_READ_BUF_SIZE],
             offset: 0,
             filled: 0,
         };

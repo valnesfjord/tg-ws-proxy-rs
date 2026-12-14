@@ -54,6 +54,26 @@ fn a_fragmented_packet_uses_one_assembly_buffer() {
 }
 
 #[test]
+fn a_header_does_not_reserve_a_large_packet_and_the_last_bytes_do_not_double_it() {
+    let (mut splitter, mut enc) = splitter_and_encryptor(ProtoTag::Intermediate);
+    let mut packet = intermediate_packet(1024 * 1024);
+    assert!(
+        splitter
+            .split_and_encrypt(&mut packet[..4], &mut enc)
+            .is_empty()
+    );
+    assert!(splitter.packet.capacity() < 1024);
+    assert!(
+        splitter
+            .split_and_encrypt(&mut packet[4..1024 * 1024], &mut enc)
+            .is_empty()
+    );
+    let parts = splitter.split_and_encrypt(&mut packet[1024 * 1024..], &mut enc);
+    assert_eq!(parts[0], packet);
+    assert_eq!(parts[0].capacity(), packet.len());
+}
+
+#[test]
 fn disabling_the_splitter_releases_assembly_state() {
     let (mut splitter, mut enc) = splitter_and_encryptor(ProtoTag::PaddedIntermediate);
     let big = intermediate_packet(128 * 1024);

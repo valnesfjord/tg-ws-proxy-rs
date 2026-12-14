@@ -13,7 +13,7 @@
 //!       │                Cloudflare Worker, Cloudflare proxy (H2/WS), upstream
 //!       │                MTProto proxy, and finally raw TCP
 //!       ▼
-//!  [bridge_ws / bridge_relay / bridge_tcp]  ← bidirectional re-encryption
+//!  [bridge_ws / bridge_relay / cf_h2::bridge]  ← bidirectional re-encryption
 //! ```
 //!
 //! Routing and bridging are deliberately separated: [`select_upstream`] owns
@@ -31,11 +31,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cipher::StreamCipher;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use tungstenite::Message;
 
@@ -44,12 +43,13 @@ use crate::crypto::{
     AesCtr256, ProtoTag, build_raw_ciphers, generate_client_handshake, generate_relay_init,
 };
 use crate::faketls::{
-    TLS_MAX_RECORD_PAYLOAD, TLS_READ_HEADROOM, build_faketls_client_hello,
-    drain_faketls_server_hello, read_tls_appdata, sign_faketls_client_hello, write_tls_appdata,
-    write_tls_client_init,
+    build_faketls_client_hello, drain_faketls_server_hello, read_tls_appdata,
+    sign_faketls_client_hello, write_tls_appdata, write_tls_client_init,
 };
 use crate::inbound::mtproto::MtProto;
-use crate::inbound::{self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, Session};
+use crate::inbound::{
+    self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, INITIAL_READ_BUF_SIZE, Session,
+};
 use crate::outbound::OutboundConnector;
 use crate::pool::{CfTarget, CfTier, WsPool};
 use crate::runtime::{AbortOnDrop, Runtime};
@@ -62,20 +62,8 @@ use crate::ws_client::{
 type TcpReader = OwnedReadHalf;
 type TcpWriter = OwnedWriteHalf;
 
-/// Relay buffer size for reads from the *remote* side.
-///
-/// Deliberately small: it is allocated (and zeroed) per connection, so on the
-/// routers and embedded boxes this proxy targets it dominates the
-/// per-connection footprint.  16 KiB matches the cap the FakeTLS bridge has
-/// always run at — a full TLS record — and costs only extra `read` syscalls,
-/// since the per-byte work (AES-CTR, framing) is unchanged.
-///
-/// How many of these a connection holds depends on its path.  The default
-/// WebSocket bridge holds none: `bridge_ws` reads downloads as owned frames
-/// off the socket and only buffers the client direction.  `bridge_tcp` and the
-/// plain relay hold one per direction.  So 200 concurrent connections went
-/// from 12.5 MiB to 3.1 MiB on the WebSocket path, and from 25 MiB to 6.2 MiB
-/// on the TCP fallback.
+/// Maximum plain TCP download read. Uploads and FakeTLS downloads allow
+/// the same extra record headroom as the inbound handshake.
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 /// A client direction's transport obfuscation; `None` for a plain transport.
 struct ClientCipher(Option<AesCtr256>);
@@ -112,6 +100,10 @@ static IP_FAIL: CooldownMap<String> = CooldownMap::new();
 static UPSTREAM_FAIL: CooldownMap<String> = CooldownMap::new();
 /// Per-Worker cooldown for the Cloudflare Worker path.
 static CF_WORKER_FAIL: CooldownMap<String> = CooldownMap::new();
+
+pub(crate) fn direct_refill_allowed(target_ip: &str) -> bool {
+    !IP_FAIL.active(target_ip)
+}
 
 fn upstream_key(host: &str, port: u16) -> String {
     format!("{}:{}", host, port)
@@ -435,7 +427,7 @@ async fn select_bridge(
         }
     }
 
-    let transport = session.transport.take()?;
+    let transport = session.transport.as_ref()?;
     let dc_id = u32::from(transport.dc_idx.unsigned_abs());
     let is_media = transport.dc_idx < 0;
     debug!(
@@ -501,34 +493,88 @@ async fn select_bridge(
         }
     }
 
-    // Whatever the inbound, the Telegram side is keyed the same way; built
-    // after the ladder so these ciphers are not held across it.
-    let relay_init = generate_relay_init(transport.proto, transport.dc_idx);
-    let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
-    let (clt_dec, clt_enc) = match transport.obfuscation {
+    // Erase the dial futures and move only the selected relay into the
+    // session. H2 has no obfuscated upstream transport and an MTProxy already
+    // supplied its own ciphers during the handshake.
+    let reader = session.reader;
+    let writer = session.writer;
+    let proto = transport.proto;
+    let dc_idx = transport.dc_idx;
+    let (clt_dec, clt_enc) = match session.transport.take()?.obfuscation {
         Some((dec, enc)) => (Some(dec), Some(enc)),
         None => (None, None),
     };
-    Some(bridge_selected(
-        session.reader,
-        session.writer,
-        upstream,
-        BridgeDispatch {
+    let (conn, kind) = match upstream {
+        Upstream::H2(lane) => {
+            let bridge = crate::cf_h2::bridge(reader, writer, lane, proto, clt_dec, clt_enc);
+            return Some(Box::pin(bridge.map(move |result| {
+                info!(
+                    "[{}] DC{} media HTTP/2 session closed: {}",
+                    label,
+                    dc_id,
+                    result.err().as_deref().unwrap_or("finished")
+                );
+            })));
+        }
+        Upstream::Ws { ws, framing } => {
+            let relay_init = generate_relay_init(proto, dc_idx);
+            let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
+            return Some(Box::pin(bridge_ws(
+                reader,
+                writer,
+                WsBridgeParams {
+                    label,
+                    ws,
+                    framing,
+                    relay_init,
+                    ciphers: BridgeCiphers {
+                        clt_dec: ClientCipher(clt_dec),
+                        clt_enc: ClientCipher(clt_enc),
+                        tg_enc,
+                        tg_dec,
+                    },
+                    proto,
+                    dc: dc_id,
+                    is_media,
+                },
+            )));
+        }
+        Upstream::Mtproto(conn) => {
+            let kind = if conn.faketls {
+                "upstream FakeTLS"
+            } else {
+                "upstream"
+            };
+            (conn, kind)
+        }
+        Upstream::Tcp(dst) => {
+            let conn = connect_tcp_fallback(&reader, &dst, &route).await?;
+            (conn, "TCP")
+        }
+        #[cfg(target_os = "linux")]
+        Upstream::TransparentTcp(_) => {
+            unreachable!("transparent TCP relays the original transport")
+        }
+    };
+    Some(Box::pin(bridge_relay(
+        reader,
+        writer,
+        RelayParams {
             label,
-            relay_init,
+            rem_reader: conn.reader,
+            rem_writer: conn.writer,
             ciphers: BridgeCiphers {
                 clt_dec: ClientCipher(clt_dec),
                 clt_enc: ClientCipher(clt_enc),
-                tg_enc,
-                tg_dec,
+                tg_enc: conn.enc,
+                tg_dec: conn.dec,
             },
-            proto: transport.proto,
+            faketls: conn.faketls,
+            kind,
             dc: dc_id,
             is_media,
-            tcp_connect_timeout: route.timeouts.tcp_fallback,
-            runtime: Arc::clone(&runtime),
         },
-    ))
+    )))
 }
 
 /// The upstream a connection was routed to, ready to be bridged.
@@ -551,120 +597,6 @@ enum Upstream {
     Tcp(String),
     #[cfg(target_os = "linux")]
     TransparentTcp(SocketAddr),
-}
-
-struct BridgeDispatch {
-    label: SocketAddr,
-    relay_init: [u8; 64],
-    ciphers: BridgeCiphers,
-    proto: ProtoTag,
-    dc: u32,
-    is_media: bool,
-    tcp_connect_timeout: Duration,
-    runtime: Arc<Runtime>,
-}
-
-/// Erase the unselected bridge variants before the session-long await.
-///
-/// Returning one boxed trait object matters here: an `async` `match` reserves
-/// enough state for its widest branch even though a connection uses exactly
-/// one of them. This synchronous dispatch moves only the selected bridge into
-/// its allocation, then drops the `Upstream` enum immediately.
-fn bridge_selected(
-    reader: ClientReader,
-    writer: ClientWriter,
-    upstream: Upstream,
-    params: BridgeDispatch,
-) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    let BridgeDispatch {
-        label,
-        relay_init,
-        ciphers,
-        proto,
-        dc,
-        is_media,
-        tcp_connect_timeout,
-        runtime,
-    } = params;
-
-    match upstream {
-        Upstream::H2(lane) => Box::pin(async move {
-            let result = crate::cf_h2::bridge(
-                reader,
-                writer,
-                lane,
-                proto,
-                ciphers.clt_dec.0,
-                ciphers.clt_enc.0,
-            )
-            .await;
-            info!(
-                "[{}] DC{} media HTTP/2 session closed: {}",
-                label,
-                dc,
-                result.err().as_deref().unwrap_or("finished")
-            );
-        }),
-        Upstream::Ws { ws, framing } => Box::pin(bridge_ws(
-            reader,
-            writer,
-            WsBridgeParams {
-                label,
-                ws,
-                framing,
-                relay_init,
-                ciphers,
-                proto,
-                dc,
-                is_media,
-            },
-        )),
-        Upstream::Mtproto(conn) => {
-            let BridgeCiphers {
-                clt_dec, clt_enc, ..
-            } = ciphers;
-
-            Box::pin(bridge_relay(
-                reader,
-                writer,
-                RelayParams {
-                    label,
-                    rem_reader: conn.reader,
-                    rem_writer: conn.writer,
-                    ciphers: BridgeCiphers {
-                        clt_dec,
-                        clt_enc,
-                        tg_enc: conn.enc,
-                        tg_dec: conn.dec,
-                    },
-                    faketls: conn.faketls,
-                    dc,
-                    is_media,
-                },
-            ))
-        }
-        Upstream::Tcp(dst) => Box::pin(async move {
-            bridge_tcp(
-                reader,
-                writer,
-                TcpBridgeParams {
-                    label,
-                    dst: &dst,
-                    relay_init: &relay_init,
-                    ciphers,
-                    dc,
-                    is_media,
-                    connect_timeout: tcp_connect_timeout,
-                    runtime,
-                },
-            )
-            .await;
-        }),
-        #[cfg(target_os = "linux")]
-        Upstream::TransparentTcp(_) => {
-            unreachable!("transparent TCP relays the original transport")
-        }
-    }
 }
 
 /// How the client's byte stream has to be cut into WebSocket messages.
@@ -801,7 +733,7 @@ impl Route<'_> {
                 self.is_media,
                 target_ip,
                 self.config.skip_tls_verify,
-                !IP_FAIL.active(target_ip),
+                direct_refill_allowed(target_ip),
             )
             .await;
         if let Some(ws) = pooled {
@@ -1557,7 +1489,14 @@ struct WsBridgeParams {
     is_media: bool,
 }
 
-async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeParams) {
+// Spawn before building the download future so it never reserves room for
+// the upload ciphers or the unsplit WebSocket. The cancellation guard must
+// already own the task if the bridge is dropped before its first poll.
+fn bridge_ws(
+    reader: ClientReader,
+    writer: ClientWriter,
+    params: WsBridgeParams,
+) -> impl Future<Output = ()> {
     let WsBridgeParams {
         label,
         ws,
@@ -1582,9 +1521,8 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
 
     let start = Instant::now();
     let bytes_up = Arc::new(StdMutex::new(0));
-    let mut bytes_down = 0;
 
-    let upload = tokio::spawn({
+    let upload = AbortOnDrop(tokio::spawn({
         let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
         async move {
             // Keep every sink operation in this direction so upload and download
@@ -1595,10 +1533,10 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
             }
 
             let mut reader = reader;
-            let mut buf = vec![0u8; CLIENT_READ_BUF_SIZE];
+            let mut buf = reader.relay_buffer();
 
             loop {
-                let n = match reader.read(&mut buf).await {
+                let n = match reader.read_relay(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
@@ -1612,7 +1550,7 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                     // Split into MTProto packets and send as separate WS frames.
                     Some(splitter) => {
                         let mut sent = true;
-                        for part in splitter.split_and_encrypt(chunk, &mut tg_enc) {
+                        for part in splitter.packets(chunk, &mut tg_enc) {
                             if ws_sink.send(Message::Binary(part)).await.is_err() {
                                 sent = false;
                                 break;
@@ -1651,39 +1589,42 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
             // promptly instead of waiting indefinitely.
             let _ = ws_sink.close().await;
         }
-    });
+    }));
 
-    let download = async {
-        let mut writer = writer;
+    async move {
+        let mut bytes_down = 0;
+        let download = async {
+            let mut writer = writer;
 
-        loop {
-            // Use the source half of the split WS stream.
-            let data = match ws_source.next().await {
-                Some(Ok(Message::Binary(b))) => b,
-                Some(Ok(Message::Text(t))) => t.into_bytes(),
-                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-                _ => break,
-            };
-            let mut data = data;
+            loop {
+                // Use the source half of the split WS stream.
+                let data = match ws_source.next().await {
+                    Some(Ok(Message::Binary(b))) => b,
+                    Some(Ok(Message::Text(t))) => t.into_bytes(),
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+                    _ => break,
+                };
+                let mut data = data;
 
-            // Decrypt from Telegram, then re-encrypt for client.
-            tg_dec.apply_keystream(&mut data);
-            clt_enc.apply_keystream(&mut data);
+                // Decrypt from Telegram, then re-encrypt for client.
+                tg_dec.apply_keystream(&mut data);
+                clt_enc.apply_keystream(&mut data);
 
-            if writer.write_all(&data).await.is_err() {
-                break;
+                if writer.write_all(&data).await.is_err() {
+                    break;
+                }
+
+                bytes_down += data.len() as u64;
             }
+        };
 
-            bytes_down += data.len() as u64;
-        }
-    };
+        let closed_by = join_bridge(upload, download).await;
+        let bytes_up = *bytes_up.lock().unwrap();
 
-    let closed_by = join_bridge(upload, download).await;
-    let bytes_up = *bytes_up.lock().unwrap();
-
-    log_session_closed(
-        label, dc, is_media, "WS", closed_by, bytes_up, bytes_down, start,
-    );
+        log_session_closed(
+            label, dc, is_media, "WS", closed_by, bytes_up, bytes_down, start,
+        );
+    }
 }
 
 // ─── Upstream MTProto proxy connection ───────────────────────────────────────
@@ -1789,36 +1730,33 @@ pub(crate) async fn connect_mtproto_upstream(
     })
 }
 
-// ─── Upstream MTProto relay bridge ───────────────────────────────────────────
+// ─── Byte-stream relay ──────────────────────────────────────────────────────
 
-/// Bidirectional bridge between the client (TCP) and an upstream MTProto proxy
-/// (TCP).  The upstream proxy handles the onward Telegram connection.
-///
-/// With `faketls` set, traffic to and from the upstream is additionally
-/// wrapped in TLS Application Data records (`\x17\x03\x03` + 2-byte
-/// big-endian length + payload).  The AES-CTR re-encryption operates on the
-/// payload inside those records, exactly as in the plain case.
-///
-/// `ciphers.tg_enc` / `ciphers.tg_dec` must already be set to the upstream
-/// session ciphers returned by [`connect_mtproto_upstream`].  No relay init is
-/// sent here — the client handshake was the only setup packet.
+/// Raw TCP and MTProxy use the same byte stream once their respective init
+/// packets are on the wire. Only an upstream 0xee secret adds TLS records.
 struct RelayParams {
     label: SocketAddr,
     rem_reader: TcpReader,
     rem_writer: TcpWriter,
     ciphers: BridgeCiphers,
     faketls: bool,
+    kind: &'static str,
     dc: u32,
     is_media: bool,
 }
 
-async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayParams) {
+fn bridge_relay(
+    reader: ClientReader,
+    writer: ClientWriter,
+    params: RelayParams,
+) -> impl Future<Output = ()> {
     let RelayParams {
         label,
         rem_reader,
         rem_writer,
         ciphers,
         faketls,
+        kind,
         dc,
         is_media,
     } = params;
@@ -1832,10 +1770,9 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
 
     let start = Instant::now();
     let bytes_up = Arc::new(StdMutex::new(0));
-    let mut bytes_down = 0;
 
     // ── Upload: client → upstream ────────────────────────────────────────
-    let upload = tokio::spawn({
+    let upload = AbortOnDrop(tokio::spawn({
         let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
 
         async move {
@@ -1843,10 +1780,10 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
             let mut rem_writer = rem_writer;
             // Sized for the client side; `write_tls_appdata` re-chunks to the TLS
             // record limit on its way out, so a larger read is safe.
-            let mut buf = vec![0u8; CLIENT_READ_BUF_SIZE];
+            let mut buf = reader.relay_buffer();
 
             loop {
-                let n = match reader.read(&mut buf).await {
+                let n = match reader.read_relay(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
@@ -1866,175 +1803,98 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
                 bytes.add(n);
             }
         }
-    });
+    }));
 
     // ── Download: upstream → client ──────────────────────────────────────
-    let download = async {
-        let mut rem_reader = rem_reader;
-        let mut writer = writer;
-        // In FakeTLS mode this must fit a whole record: `read_tls_appdata`
-        // reports one that does not as `Ok(0)`, which the loop below cannot
-        // tell from a clean EOF.
-        let mut buf = vec![
-            0u8;
-            if faketls {
-                TLS_MAX_RECORD_PAYLOAD + TLS_READ_HEADROOM
-            } else {
-                RELAY_BUF_SIZE
+    async move {
+        let mut bytes_down = 0;
+        let download = async {
+            let mut rem_reader = rem_reader;
+            let mut writer = writer;
+            // In FakeTLS mode this must fit a whole record: `read_tls_appdata`
+            // reports one that does not as `Ok(0)`, which the loop below cannot
+            // tell from a clean EOF.
+            let mut buf = vec![
+                0u8;
+                if faketls {
+                    CLIENT_READ_BUF_SIZE
+                } else {
+                    INITIAL_READ_BUF_SIZE
+                }
+            ];
+
+            loop {
+                let read = if faketls {
+                    read_tls_appdata(&mut rem_reader, &mut buf).await
+                } else {
+                    rem_reader.read(&mut buf).await
+                };
+                let n = match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+
+                if n == buf.len() && n < RELAY_BUF_SIZE {
+                    buf.resize(RELAY_BUF_SIZE, 0);
+                }
+                let chunk = &mut buf[..n];
+                tg_dec.apply_keystream(chunk);
+                clt_enc.apply_keystream(chunk);
+
+                if writer.write_all(chunk).await.is_err() {
+                    break;
+                }
+
+                bytes_down += n as u64;
             }
-        ];
+        };
 
-        loop {
-            let read = if faketls {
-                read_tls_appdata(&mut rem_reader, &mut buf).await
-            } else {
-                rem_reader.read(&mut buf).await
-            };
-            let n = match read {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
+        let closed_by = join_bridge(upload, download).await;
+        let bytes_up = *bytes_up.lock().unwrap();
 
-            let chunk = &mut buf[..n];
-            tg_dec.apply_keystream(chunk);
-            clt_enc.apply_keystream(chunk);
-
-            if writer.write_all(chunk).await.is_err() {
-                break;
-            }
-
-            bytes_down += n as u64;
-        }
-    };
-
-    let closed_by = join_bridge(upload, download).await;
-    let bytes_up = *bytes_up.lock().unwrap();
-
-    let kind = if faketls {
-        "upstream FakeTLS"
-    } else {
-        "upstream"
-    };
-    log_session_closed(
-        label, dc, is_media, kind, closed_by, bytes_up, bytes_down, start,
-    );
+        log_session_closed(
+            label, dc, is_media, kind, closed_by, bytes_up, bytes_down, start,
+        );
+    }
 }
 
 // ─── TCP fallback bridge ─────────────────────────────────────────────────────
 
-/// Connect directly to `dst:443` and bridge the re-encrypted streams.
-///
-/// Logs a session-close line on return (matching the `bridge_ws` format).
-struct TcpBridgeParams<'a> {
-    label: SocketAddr,
-    dst: &'a str,
-    relay_init: &'a [u8; 64],
-    ciphers: BridgeCiphers,
-    dc: u32,
-    is_media: bool,
-    connect_timeout: Duration,
-    runtime: Arc<Runtime>,
-}
-
-async fn bridge_tcp(
-    mut reader: ClientReader,
-    mut writer: ClientWriter,
-    params: TcpBridgeParams<'_>,
-) {
-    let TcpBridgeParams {
-        label,
-        dst,
-        relay_init,
-        ciphers,
-        dc,
-        is_media,
-        connect_timeout,
-        runtime,
-    } = params;
-
+async fn connect_tcp_fallback(
+    reader: &ClientReader,
+    dst: &str,
+    route: &Route<'_>,
+) -> Option<UpstreamConnection> {
+    let label = route.label;
+    let connect_timeout = route.timeouts.tcp_fallback;
     let remote = tokio::select! {
-        result = runtime.outbound().connect(dst, 443, connect_timeout) => match result {
+        result = route.runtime.outbound().connect(dst, 443, connect_timeout) => match result {
             Ok(stream) => stream,
             Err(e) => {
                 warn!("[{}] TCP fallback connect failed: {}", label, e);
-                return;
+                return None;
             }
         },
-        _ = reader.wait_for_disconnect(connect_timeout, false) => return,
+        _ = reader.wait_for_disconnect(connect_timeout, false) => return None,
     };
 
     let _ = remote.set_nodelay(true);
-    let (mut rem_reader, mut rem_writer) = remote.into_split();
+    let (rem_reader, mut rem_writer) = remote.into_split();
 
-    // Send relay init to the remote Telegram server.
-    if let Err(e) = rem_writer.write_all(relay_init).await {
+    let relay_init = generate_relay_init(route.proto, route.dc_idx);
+    if let Err(e) = rem_writer.write_all(&relay_init).await {
         warn!("[{}] TCP fallback: send relay init failed: {}", label, e);
-        return;
+        return None;
     }
 
-    let BridgeCiphers {
-        mut clt_dec,
-        mut clt_enc,
-        mut tg_enc,
-        mut tg_dec,
-    } = ciphers;
-
-    let start = Instant::now();
-    let bytes_up = Arc::new(StdMutex::new(0));
-    let mut bytes_down = 0;
-
-    let upload = tokio::spawn({
-        let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
-
-        async move {
-            let mut buf = vec![0u8; CLIENT_READ_BUF_SIZE];
-
-            loop {
-                let n = match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                let chunk = &mut buf[..n];
-
-                clt_dec.apply_keystream(chunk);
-                tg_enc.apply_keystream(chunk);
-
-                if rem_writer.write_all(chunk).await.is_err() {
-                    break;
-                }
-
-                bytes.add(n);
-            }
-        }
-    });
-
-    let download = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
-
-        loop {
-            let n = match rem_reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let chunk = &mut buf[..n];
-
-            tg_dec.apply_keystream(chunk);
-            clt_enc.apply_keystream(chunk);
-
-            if writer.write_all(chunk).await.is_err() {
-                break;
-            }
-
-            bytes_down += n as u64;
-        }
-    };
-
-    let closed_by = join_bridge(upload, download).await;
-    let bytes_up = *bytes_up.lock().unwrap();
-
-    log_session_closed(
-        label, dc, is_media, "TCP", closed_by, bytes_up, bytes_down, start,
-    );
+    let (enc, dec) = build_raw_ciphers(&relay_init);
+    Some(UpstreamConnection {
+        reader: rem_reader,
+        writer: rem_writer,
+        enc,
+        dec,
+        faketls: false,
+    })
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -2046,11 +1906,10 @@ async fn bridge_tcp(
 /// Joining both directions instead left zombie connections behind that
 /// exhausted the file-descriptor limit.
 ///
-async fn join_bridge<D>(upload: JoinHandle<()>, download: D) -> ClosedBy
+async fn join_bridge<D>(mut upload: AbortOnDrop, download: D) -> ClosedBy
 where
     D: Future<Output = ()>,
 {
-    let mut upload = AbortOnDrop(upload);
     tokio::pin!(download);
 
     tokio::select! {
