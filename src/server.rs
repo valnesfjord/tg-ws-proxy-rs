@@ -32,7 +32,7 @@ pub enum RunError {
     InvalidPin(String),
     /// `{host}:{port}` is not a valid socket address.
     InvalidListenAddress(String),
-    /// The listen socket could not be bound.
+    /// Binding a listener or managing its transparent routing failed.
     Bind {
         addr: SocketAddr,
         source: std::io::Error,
@@ -41,12 +41,34 @@ pub enum RunError {
     CheckFailed,
 }
 
+// Keep the public RunError exhaustive for embedders while distinguishing
+// routing failures from socket errors in the startup diagnostic.
+#[derive(Debug)]
+struct TransparentError(std::io::Error);
+
+impl std::fmt::Display for TransparentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "transparent mode failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for TransparentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidOutbound(e) => write!(f, "invalid outbound proxy config: {e}"),
             Self::InvalidPin(e) => write!(f, "invalid pinned upstream config: {e}"),
             Self::InvalidListenAddress(addr) => write!(f, "invalid listen address: {addr}"),
+            Self::Bind { source, .. }
+                if source.get_ref().is_some_and(|e| e.is::<TransparentError>()) =>
+            {
+                write!(f, "{source}")
+            }
             Self::Bind { addr, source } => write!(f, "cannot bind {addr}: {source}"),
             Self::CheckFailed => write!(f, "connectivity check failed"),
         }
@@ -287,21 +309,20 @@ pub async fn run_with_listen(
     let bound_addr = listeners[0].addr();
     let mtproto_links = listeners[0].links(&config);
     #[cfg(target_os = "linux")]
+    let transparent_error = |source: std::io::Error| RunError::Bind {
+        addr: bound_addr,
+        source: std::io::Error::new(source.kind(), TransparentError(source)),
+    };
+    #[cfg(target_os = "linux")]
     let transparent = if config.interception_port().is_some() {
         let pick = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
-            .map_err(|source| RunError::Bind {
-                addr: bound_addr,
-                source,
-            })?;
+            .map_err(transparent_error)?;
         let ipv6 = listeners.iter().any(|listener| {
             listener.addr().is_ipv6() && Some(listener.addr().port()) == config.interception_port()
         });
         let firewall = crate::transparent::Firewall::install(&config, ipv6)
             .await
-            .map_err(|source| RunError::Bind {
-                addr: bound_addr,
-                source,
-            })?;
+            .map_err(transparent_error)?;
         Some((firewall, pick))
     } else {
         None
@@ -665,10 +686,7 @@ pub async fn run_with_listen(
     if let Some((firewall, mut monitor)) = transparent {
         monitor.0.abort();
         let _ = (&mut monitor.0).await;
-        firewall.remove().await.map_err(|source| RunError::Bind {
-            addr: bound_addr,
-            source,
-        })?;
+        firewall.remove().await.map_err(transparent_error)?;
     }
     if let Some(all_ok) = check_ok {
         return if all_ok {
