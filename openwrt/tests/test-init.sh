@@ -372,10 +372,23 @@ for transport in unset tls http_fallback http; do
     EVENTS=(); ENVS=()
     if [[ "$transport" == unset ]]; then unset 'CFG[main.cf_transport]'; else CFG[main.cf_transport]=$transport; fi
     start_service
-    if [[ "$transport" == http_fallback ]]; then has_env 'TG_CF_HTTP_FALLBACK=true'
-    elif has_env 'TG_CF_HTTP_FALLBACK=true'; then exit 1; fi
-    if [[ "$transport" == http ]]; then has_env 'TG_CF_DISABLE_TLS=true'
-    elif has_env 'TG_CF_DISABLE_TLS=true'; then exit 1; fi
+    has_event 'open:tg-ws-proxy-rs.main'
+    # clap treats even an explicit false as present for conflicting flags.
+    flags=()
+    for item in "${ENVS[@]}"; do
+        case "$item" in
+            TG_CF_HTTP_FALLBACK=*|TG_CF_DISABLE_TLS=*) flags+=("$item") ;;
+        esac
+    done
+    case "$transport" in
+        unset|tls) expected='' ;;
+        http_fallback) expected='TG_CF_HTTP_FALLBACK=true' ;;
+        http) expected='TG_CF_DISABLE_TLS=true' ;;
+    esac
+    [[ "${flags[*]}" == "$expected" ]] || {
+        printf 'FAIL: cf_transport=%s produced [%s], expected [%s]\n' "$transport" "${flags[*]}" "$expected" >&2
+        exit 1
+    }
 done
 
 printf 'PASS: init/UCI mapping\n'
