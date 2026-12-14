@@ -23,7 +23,12 @@ permission to manage its own TPROXY table and policy routes.
 ## Transparent Telegram
 
 Install `ip-full` and `kmod-nft-tproxy` from the router's firmware feed. The
-mode uses the `nft` command supplied by firewall4. In LuCI, enable
+mode uses the `nft` command supplied by firewall4. Both the init script and
+the proxy prefer `/usr/libexec/ip-full` when executable, even if a BusyBox
+update changed `/sbin/ip`. You can leave the system symlink alone. On other
+installations the proxy uses `ip` from `PATH`.
+
+In LuCI, enable
 **Transparent Telegram mode**, choose the incoming LAN devices (default
 `br-lan`), then Save & Apply. Turn off the proxy inside Telegram. The service
 uses the configured listen port and shows its last route measurements in LuCI.

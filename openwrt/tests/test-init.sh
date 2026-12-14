@@ -77,6 +77,35 @@ logger() { EVENTS+=("logger:$*"); }
 
 # shellcheck source=/dev/null
 source "$INIT"
+
+# An upgraded BusyBox can take over /sbin/ip while ip-full is still installed.
+# shellcheck disable=SC2218,SC2329 # The sourced prepare_transparent calls these stubs before we replace it.
+(
+    [[ "$IP_FULL" == /usr/libexec/ip-full ]]
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    TRANSPARENT_STATE="$tmp/state"
+    IP_FULL="$tmp/ip-full"
+    nft() { :; }
+    chown() { :; }
+    ip() { return 1; }
+    cat > "$IP_FULL" <<'SH'
+#!/bin/sh
+[ "$*" = "-j -N -4 rule show" ] || exit 1
+echo '[]'
+SH
+    chmod +x "$IP_FULL"
+    prepare_transparent
+    [[ -d "$TRANSPARENT_STATE" ]]
+    mv "$IP_FULL" "$tmp/disabled"
+    if prepare_transparent; then
+        printf 'FAIL: accepted BusyBox ip without ip-full\n' >&2
+        exit 1
+    fi
+    ip() { [[ "$*" == "-j -N -4 rule show" ]]; }
+    prepare_transparent
+)
+
 capabilities_available() { [[ "$TEST_BIND_CAP_AVAILABLE" == 1 ]]; }
 prepare_transparent() { EVENTS+=("prepare:transparent"); }
 

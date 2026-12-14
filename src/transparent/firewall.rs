@@ -243,7 +243,7 @@ impl Firewall {
             for interface in interfaces {
                 append_rule(&mut batch, "add", Some((interface, self.mark)));
             }
-            command("ip", &[family, "-batch", "-"], Some(batch.as_bytes())).await?;
+            ip_command(&[family, "-batch", "-"], Some(batch.as_bytes())).await?;
         }
         command("nft", &["-f", "-"], Some(rules.as_bytes())).await?;
         write_status(
@@ -431,12 +431,7 @@ async fn remove_routing(family: &str, routing: Routing) -> io::Result<()> {
         }
     }
     if !batch.is_empty() {
-        command(
-            "ip",
-            &[family, "-force", "-batch", "-"],
-            Some(batch.as_bytes()),
-        )
-        .await?;
+        ip_command(&[family, "-force", "-batch", "-"], Some(batch.as_bytes())).await?;
     }
     Ok(())
 }
@@ -535,19 +530,25 @@ async fn nft_json(args: &[&str]) -> io::Result<Vec<Value>> {
 
 async fn ip_rules(family: &str) -> io::Result<Vec<Value>> {
     Ok(serde_json::from_slice(
-        &command("ip", &["-j", "-N", family, "rule", "show"], None).await?,
+        &ip_command(&["-j", "-N", family, "rule", "show"], None).await?,
     )?)
 }
 
 async fn ip_routes(family: &str) -> io::Result<Vec<Value>> {
     Ok(serde_json::from_slice(
-        &command(
-            "ip",
-            &["-j", "-N", family, "route", "show", "table", "all"],
-            None,
-        )
-        .await?,
+        &ip_command(&["-j", "-N", family, "route", "show", "table", "all"], None).await?,
     )?)
+}
+
+async fn ip_command(args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    // An OpenWrt update can point /sbin/ip back at BusyBox even with ip-full installed.
+    const IP_FULL: &str = "/usr/libexec/ip-full";
+    let program = if fs::metadata(IP_FULL).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
+        IP_FULL
+    } else {
+        "ip"
+    };
+    command(program, args, input).await
 }
 
 async fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> {
@@ -579,6 +580,11 @@ async fn command(program: &str, args: &[&str], input: Option<&[u8]>) -> io::Resu
     .await
     .map_err(|_| io::Error::other(format!("{program} {} timed out", args.join(" "))))??;
     if !output.status.success() {
+        if program == "ip" && output.stderr.starts_with(b"BusyBox") {
+            return Err(io::Error::other(
+                "BusyBox ip lacks JSON support. Install iproute2 (ip-full on OpenWrt)",
+            ));
+        }
         return Err(io::Error::other(format!(
             "{program} {}: {}",
             args.join(" "),

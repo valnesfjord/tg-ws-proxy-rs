@@ -11,6 +11,7 @@ CONFIG="tg-ws-proxy-rs"
 SECTION="main"
 CAPABILITIES="/etc/capabilities/tg-ws-proxy-rs.json"
 TRANSPARENT_STATE="/var/run/tg-ws-proxy-rs"
+IP_FULL="/usr/libexec/ip-full"
 EXTRA_COMMANDS="pick transparent_ready"
 EXTRA_HELP="	pick               Recheck transparent routes
 	transparent_ready  Check transparent listener readiness"
@@ -141,7 +142,10 @@ rust_log_filter() {
 }
 
 prepare_transparent() {
-	if ! command -v nft >/dev/null 2>&1 || ! ip -j -N rule show >/dev/null 2>&1; then
+	local ip_cmd
+	ip_cmd=ip
+	[ ! -x "$IP_FULL" ] || ip_cmd="$IP_FULL"
+	if ! command -v nft >/dev/null 2>&1 || ! "$ip_cmd" -j -N -4 rule show >/dev/null 2>&1; then
 		logger -t "$NAME" "transparent mode requires nftables, ip-full and kmod-nft-tproxy"
 		return 1
 	fi

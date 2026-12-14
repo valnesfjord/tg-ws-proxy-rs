@@ -300,7 +300,7 @@ if (run_proxy --pinned-upstream tcp) >"$work/collision.log" 2>&1; then
     echo "Expected collision to prevent startup" >&2
     exit 1
 fi
-grep -q 'conflicts with an existing' "$work/collision.log"
+grep -q 'transparent mode failed: .*conflicts with an existing' "$work/collision.log"
 ip -n "$router" rule show | grep -q '727:.*lookup main'
 ip -n "$router" rule del priority 727 lookup main
 empty_rules
