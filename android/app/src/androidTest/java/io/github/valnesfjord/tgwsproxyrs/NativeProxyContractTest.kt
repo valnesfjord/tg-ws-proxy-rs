@@ -28,6 +28,25 @@ import java.net.Socket
  */
 @RunWith(AndroidJUnit4::class)
 class NativeProxyContractTest {
+    @Test
+    fun volunteerModeIsCliOnly() {
+        val error = awaitRejection("--relay-listen 0.0.0.0:4443")
+        assertTrue(error, error.contains("--relay-listen"))
+        assertFalse(NativeProxy.nativeIsRunning())
+    }
+
+    @Test
+    fun relaySwitchPreservesOtherArguments() {
+        val args = ProxyService.DEFAULT_ARGS + " --relay-transport tls --relay-bootstrap 'a --relay file'"
+        assertFalse(RelayArgs(args).enabled)
+        val enabled = RelayArgs(args).withEnabled(true)
+        assertTrue(RelayArgs(enabled).enabled)
+        assertEquals(enabled, RelayArgs(enabled).withEnabled(true))
+        assertEquals(args, RelayArgs(enabled).withEnabled(false))
+        assertEquals(args, RelayArgs("$enabled --relay-allow-default-domains").withEnabled(false))
+        assertFalse(RelayArgs("--relay-bootstrap 'unfinished").editable)
+    }
+
     @Before
     fun startFromIdle() {
         stopAndWait()

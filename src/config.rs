@@ -34,6 +34,12 @@ const DC_OVERRIDES: &[(u32, u32)] = &[(203, 2)];
 // nor any Cloudflare routing.
 const DEFAULT_DC_IP_TARGETS: &[(u32, &str)] = &[(2, "149.154.167.220"), (4, "149.154.167.220")];
 
+pub(crate) fn websocket_target(dc: u32) -> Option<&'static str> {
+    DEFAULT_DC_IP_TARGETS
+        .iter()
+        .find_map(|&(id, ip)| (id == websocket_dc(dc)).then_some(ip))
+}
+
 pub fn default_dc_ips() -> HashMap<u32, String> {
     DEFAULT_DC_IPS
         .iter()
@@ -134,6 +140,8 @@ pub enum UpstreamTier {
     /// Direct WebSocket to the DC's `--dc-ip` target (pool, fresh connect;
     /// fronted from the first attempt when `--fronting-domain` is set).
     Ws,
+    /// Volunteer relay (--relay), with optional community exits.
+    Relay,
     /// Cloudflare Worker TCP tunnel (`--cf-worker-domain`).
     Cfworker,
     /// Cloudflare-proxied WebSocket (`--cf-domain` / `--default-domains`).
@@ -186,6 +194,49 @@ pub(crate) const DEFAULT_TRANSPARENT_MARK: u32 = 0x01000000;
                   Useful on networks where raw TCP to Telegram is blocked."
 )]
 pub struct Config {
+    /// Try the volunteer network after direct WS. Relays see your IP and traffic volume.
+    #[arg(long, env = "TG_RELAY")]
+    pub relay: bool,
+    /// Volunteer on a separate publicly reachable IP:port. Shares bandwidth and exposes your IP.
+    #[arg(long,env="TG_RELAY_LISTEN", conflicts_with_all=["check","check_listener","transparent","transparent_port"])]
+    pub relay_listen: Option<std::net::SocketAddr>,
+    /// Trusted relay profile (file or relay1: string) for an independently operated network.
+    #[arg(long, env = "TG_RELAY_BOOTSTRAP")]
+    pub relay_bootstrap: Option<String>,
+    /// Transport to the volunteer.
+    #[arg(long, value_enum, default_value = "auto", env = "TG_RELAY_TRANSPORT")]
+    pub relay_transport: crate::relay::Transport,
+    /// Volunteer exits in preference order. cfworker uses --cf-worker-domain.
+    /// default-domains lets Cloudflare terminate the inner WebSocket TLS.
+    #[arg(
+        long,
+        env = "TG_RELAY_EGRESS",
+        value_enum,
+        value_delimiter = ',',
+        default_value = "direct"
+    )]
+    pub relay_egress: Vec<crate::relay::Egress>,
+    /// Client opt-in to Cloudflare-terminated relay exits from the built-in community list.
+    #[arg(long, env = "TG_RELAY_ALLOW_DEFAULT_DOMAINS", requires = "relay")]
+    pub relay_allow_default_domains: bool,
+    /// Volunteer SNI names replacing the built-in set, comma-separated.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        env = "TG_RELAY_FAKETLS_SNI",
+        requires = "relay_listen"
+    )]
+    pub relay_faketls_sni: Vec<String>,
+    /// Concurrent volunteer sessions, including handshakes.
+    #[arg(long,default_value="8",value_parser=clap::value_parser!(u16).range(1..=4096),env="TG_RELAY_MAX_CONNECTIONS")]
+    pub relay_max_connections: u16,
+    /// Aggregate volunteer throughput in decimal Mbit/s.
+    #[arg(long,default_value="5",value_parser=clap::value_parser!(u32).range(1..),env="TG_RELAY_BANDWIDTH")]
+    pub relay_bandwidth: u32,
+    /// Limit forwarded bytes per UTC day (0 means unlimited).
+    #[arg(long, default_value = "0", env = "TG_RELAY_DAILY_LIMIT")]
+    pub relay_daily_limit: u64,
+
     /// Port to listen on.
     #[arg(long, default_value = "1443", env = "TG_PORT")]
     pub port: u16,
@@ -427,7 +478,7 @@ pub struct Config {
     /// Pin the upstream tier order for non-media connections.
     ///
     /// Comma-separated tier names tried in the order given: `ws` (direct
-    /// WebSocket; needs a `--dc-ip` target for the DC), `cfworker` (Cloudflare
+    /// WebSocket with a `--dc-ip` target), `relay` (volunteer), `cfworker` (Cloudflare
     /// Worker tunnel), `cfproxy` (Cloudflare proxy), `mtproto` (upstream
     /// MTProto proxy), `tcp` (raw TCP :443).  Tiers left out are never tried
     /// for this class, and a class whose every listed tier fails is dropped
@@ -892,6 +943,12 @@ impl Config {
             .filter_map(|domain| Self::normalize_cf_worker_domain(domain))
             .collect();
 
+        // Volunteering must not accidentally expose the user's own MTProxy port.
+        if self.relay_listen.is_some() && self.host.is_none() {
+            self.host = Some("127.0.0.1".into());
+            self.link_ip.get_or_insert_with(|| "127.0.0.1".into());
+        }
+
         // Fill in a random secret if none was supplied.
         if self.secrets.is_empty() {
             let bytes: [u8; 16] = rand::random();
@@ -934,6 +991,9 @@ impl Config {
                 legacy.push(UpstreamTier::Cfproxy);
             }
             legacy.push(UpstreamTier::Ws);
+            if self.relay {
+                legacy.push(UpstreamTier::Relay);
+            }
             if !self.mtproto_proxies.is_empty() {
                 legacy.push(UpstreamTier::Mtproto);
             }
@@ -1073,13 +1133,14 @@ impl Config {
                 let unconfigured = match tier {
                     UpstreamTier::Cfworker => self.cf_worker_domains.is_empty(),
                     UpstreamTier::Cfproxy => self.cf_domains.is_empty(),
+                    UpstreamTier::Relay => !self.relay,
                     UpstreamTier::Mtproto => self.mtproto_proxies.is_empty(),
                     UpstreamTier::Ws | UpstreamTier::Tcp => false,
                 };
                 if unconfigured {
                     return Err(format!(
                         "{flag} pins the {tier} tier but nothing configures it \
-                         (--cf-worker-domain / --cf-domain / --mtproto-proxy)"
+                         (--cf-worker-domain / --cf-domain / --mtproto-proxy / --relay)"
                     ));
                 }
             }

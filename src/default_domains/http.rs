@@ -21,7 +21,7 @@ fn build_tls_config() -> rustls::ClientConfig {
 }
 
 /// Perform an HTTPS GET and return the response body as a `String`.
-pub(super) async fn https_get(
+pub(crate) async fn https_get(
     host: &str,
     path: &str,
     outbound: &OutboundConnector,

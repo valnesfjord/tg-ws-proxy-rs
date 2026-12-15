@@ -64,7 +64,7 @@ impl Inbound for Transparent {
                 obfuscation: transport.obfuscation,
             });
         let (reader, writer) = stream.into_split();
-        Ok(Session {
+        Ok(Session::Local(super::LocalSession {
             reader: ClientReader::new(reader, None),
             writer: ClientWriter::new(writer, false),
             transport,
@@ -73,7 +73,7 @@ impl Inbound for Transparent {
                 header: header.as_bytes().to_vec(),
                 dc_idx,
             })),
-        })
+        }))
     }
 
     fn links(&self, _: SocketAddr, _: &Config) -> Vec<Link> {

@@ -27,6 +27,8 @@ impl Drop for AbortOnDrop {
 }
 
 pub struct Runtime {
+    pub(crate) relay: Option<crate::relay::Client>,
+    pub(crate) volunteer: Option<std::sync::Arc<crate::relay::Volunteer>>,
     pub(crate) h2: crate::cf_h2::Pool,
     outbound: OutboundConnector,
     faketls_replays: OnceLock<Mutex<ReplayCache>>,
@@ -51,6 +53,8 @@ pub struct Runtime {
 impl Runtime {
     pub fn new(outbound: OutboundConnector) -> Self {
         Self {
+            relay: None,
+            volunteer: None,
             h2: crate::cf_h2::Pool::default(),
             outbound,
             faketls_replays: OnceLock::new(),

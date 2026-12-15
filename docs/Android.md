@@ -7,6 +7,8 @@ link appears tap it (or let the app open it) to add the proxy in Telegram.
 The listen address should be `127.0.0.1` so Telegram on the same phone can
 connect.
 
+**Use volunteer network** adds `--relay` to the saved command line shared by the activity, tile and boot receiver. Stop the proxy before changing it. In this experiment paste `--relay-bootstrap relay1:…` with the full trusted profile into the arguments. There is no public coordinator in this build. The coordinator and volunteer see your IP. Android only consumes [volunteer routes](RelayNetwork.md). Hosting requires the CLI.
+
 The app saves a random secret in its private settings on first launch and reuses
 it after restarts. Set `--secret <32 hex chars>` to supply your own. Logs go to
 the on-screen view and logcat (`tg-ws-proxy`). The app ignores `--log-file`.

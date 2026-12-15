@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.valnesfjord.tgwsproxyrs.ProxyViewModel
 import io.github.valnesfjord.tgwsproxyrs.R
+import io.github.valnesfjord.tgwsproxyrs.RelayArgs
 
 @Composable
 fun TgWsTheme(content: @Composable () -> Unit) {
@@ -135,6 +136,28 @@ fun ProxyScreen(viewModel: ProxyViewModel) {
                 Text(
                     stringResource(if (running) R.string.status_running else R.string.status_stopped),
                     style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+
+            val relay = remember(args) { RelayArgs(args) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val label = stringResource(R.string.relay_label)
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(label)
+                    Text(
+                        stringResource(R.string.relay_privacy),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = relay.enabled,
+                    enabled = !running && relay.editable,
+                    onCheckedChange = { viewModel.updateArgs(relay.withEnabled(it)) },
+                    modifier = Modifier.semantics { contentDescription = label },
                 )
             }
 

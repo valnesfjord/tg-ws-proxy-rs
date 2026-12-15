@@ -222,6 +222,9 @@ fn start_proxy(args: &str) -> Result<(), String> {
     }
 
     let config = Config::try_from_cli_line(args)?;
+    if config.relay_listen.is_some() {
+        return Err("--relay-listen is available only in the desktop CLI".into());
+    }
     install_logging(&config);
     server::install_crypto_provider();
 

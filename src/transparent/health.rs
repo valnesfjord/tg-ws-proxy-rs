@@ -15,22 +15,21 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use super::{firewall, relay};
-use crate::check::{build_req_pq_multi, matches_res_pq};
+use crate::check::{MAX_REPLY, build_req_pq_multi, matches_res_pq, probe_ws, reply_length};
 use crate::config::{Config, UpstreamTier};
 use crate::crypto::{AesCtr256, ProtoTag, build_raw_ciphers, generate_relay_init};
 use crate::inbound::{ClientReader, ClientWriter, PendingData};
 use crate::proxy::connect_mtproto_upstream;
 use crate::runtime::Runtime;
 use crate::ws_client::{
-    CfDialOpts, TgWsStream, WsConnectResult, cf_record, connect_cf_proxy_record,
-    connect_cf_worker_ws_for_dc_with_outbound_opts, connect_ws_for_dc_with_outbound, ws_recv,
-    ws_send,
+    CfDialOpts, WsConnectResult, cf_record, connect_cf_proxy_record,
+    connect_cf_worker_ws_for_dc_with_outbound_opts, connect_ws_for_dc_with_outbound,
 };
 
 const OBSERVED_LIMIT: usize = 64;
 const PROBE_CONCURRENCY: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-const MAX_REPLY: usize = 1028;
+
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const FAILED_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DCS: [i16; 12] = [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 203, -203];
@@ -419,41 +418,6 @@ async fn probe_stream(
             }
         }
     }
-}
-
-fn reply_length(reply: &[u8]) -> Option<usize> {
-    let length = u32::from_le_bytes(reply[..4].try_into().unwrap()) as usize;
-    (40..=MAX_REPLY - 4).contains(&length).then(|| length + 4)
-}
-
-async fn probe_ws(dc: i16, mut ws: TgWsStream) -> bool {
-    let init = generate_relay_init(ProtoTag::PaddedIntermediate, dc);
-    let (mut enc, mut dec) = build_raw_ciphers(&init);
-    let request = build_req_pq_multi();
-    let mut wire = request;
-    enc.apply_keystream(&mut wire);
-    if ws_send(&mut ws, init.to_vec()).await.is_err()
-        || ws_send(&mut ws, wire.to_vec()).await.is_err()
-    {
-        return false;
-    }
-    let mut reply = Vec::new();
-    while let Some(mut message) = ws_recv(&mut ws).await {
-        if message.len() > MAX_REPLY - reply.len() {
-            return false;
-        }
-        dec.apply_keystream(&mut message);
-        reply.extend_from_slice(&message);
-        if reply.len() >= 4 {
-            let Some(length) = reply_length(&reply) else {
-                return false;
-            };
-            if reply.len() >= length {
-                return matches_res_pq(&request, &reply[..length]);
-            }
-        }
-    }
-    false
 }
 
 pub(crate) async fn check(config: &Config, runtime: &Runtime) -> bool {

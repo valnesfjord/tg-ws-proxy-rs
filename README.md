@@ -103,6 +103,10 @@ binary, without the LuCI package. See
 
 Or use the `tg://proxy?...` link that is printed on startup.
 
+## Experimental volunteer network
+
+A local proxy can use a volunteer or offer a separate TCP port. The coordinator signs short-lived assignments. Traffic goes directly to the chosen volunteer. Both roles are off by default and require a trusted network profile in this branch. See the [setup and test report](docs/RelayNetwork.md) and [implementation plan](docs/RelayNetworkPlan.md).
+
 ## Transparent Telegram on Linux and OpenWrt
 
 On OpenWrt, install `ip-full` and `kmod-nft-tproxy` from your firmware feed.
@@ -305,7 +309,7 @@ tg-ws-proxy [OPTIONS]
 | `--cf-domain <DOMAIN>` | — | Cloudflare-proxied domain(s) for alternative WS routing, comma-separated |
 | `--cf-worker-domain <DOMAIN>` | — | Cloudflare Worker domain(s) for TCP-tunnel fallback, comma-separated/repeatable |
 | `--default-domains` | off | Fetch the community CF proxy domain list from GitHub and refresh it hourly (no Cloudflare setup needed) |
-| `--pinned-upstream <TIERS>` / `--pinned-media-upstream <TIERS>` | default ladder | Pin the upstream tier order (`ws,cfworker,cfproxy,mtproto,tcp`, try-order); the media flag overrides the base one for media connections, which otherwise inherit it (see [docs/Fallbacks.md](docs/Fallbacks.md#pinning-the-tier-order-per-traffic-class)) |
+| `--pinned-upstream <TIERS>` / `--pinned-media-upstream <TIERS>` | default ladder | Pin the upstream tier order (`ws,relay,cfworker,cfproxy,mtproto,tcp`, try-order); the media flag overrides the base one for media connections, which otherwise inherit it (see [docs/Fallbacks.md](docs/Fallbacks.md#pinning-the-tier-order-per-traffic-class)) |
 | `--cf-balance` | off | Round-robin load balance across multiple `--cf-domain` and `--cf-worker-domain` values |
 | `--cf-disable-tls` | off | Use plaintext `ws://` on port 80 for CF proxy and Worker connections; direct Telegram WS remains TLS |
 | `--cf-http-fallback` | off | Retry a timed-out CF proxy WebSocket on port 80. Plain HTTP exposes the hostname and connection metadata. |

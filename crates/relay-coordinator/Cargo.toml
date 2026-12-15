@@ -1,0 +1,23 @@
+[package]
+name = "tg-ws-relay-coordinator"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tg-ws-proxy-rs = { path = "../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.12"
+rusqlite = { version = "0.37", features = ["bundled"] }
+clap = { version = "4", features = ["env", "derive"] }
+serde_json = "1"
+rand = "0.9"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server","http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+hmac = "0.12"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }

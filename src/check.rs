@@ -173,7 +173,6 @@ fn reply_is_res_pq(plain: &[u8]) -> bool {
     u64::from_le_bytes(auth_key_id) == 0 && u32::from_le_bytes(ctor) == RES_PQ_CTOR
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn matches_res_pq(request: &[u8; REQ_PQ_MULTI_LEN], reply: &[u8]) -> bool {
     let Some(header) = reply.get(..44) else {
         return false;
@@ -184,6 +183,53 @@ pub(crate) fn matches_res_pq(request: &[u8; REQ_PQ_MULTI_LEN], reply: &[u8]) -> 
         && frame_len == reply.len() - 4
         && (36..=reply.len() - 24).contains(&body_len)
         && header[28..44] == request[28..44]
+}
+
+pub(crate) const MAX_REPLY: usize = 1028;
+pub(crate) fn reply_length(reply: &[u8]) -> Option<usize> {
+    let length = u32::from_le_bytes(reply[..4].try_into().unwrap()) as usize;
+    (40..=MAX_REPLY - 4).contains(&length).then(|| length + 4)
+}
+
+pub(crate) async fn probe_ws<S: AsyncRead + AsyncWrite + Unpin>(
+    dc: i16,
+    mut ws: tokio_tungstenite::WebSocketStream<S>,
+) -> bool {
+    use crate::crypto::{build_raw_ciphers, generate_relay_init};
+    use futures_util::{SinkExt, StreamExt};
+    use tungstenite::Message;
+    let init = generate_relay_init(ProtoTag::PaddedIntermediate, dc);
+    let (mut enc, mut dec) = build_raw_ciphers(&init);
+    let request = build_req_pq_multi();
+    let mut wire = request;
+    enc.apply_keystream(&mut wire);
+    if ws.send(Message::Binary(init.to_vec())).await.is_err()
+        || ws.send(Message::Binary(wire.to_vec())).await.is_err()
+    {
+        return false;
+    }
+    let mut reply = Vec::new();
+    while let Some(Ok(message)) = ws.next().await {
+        let mut message = match message {
+            Message::Binary(b) => b,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => return false,
+        };
+        if message.len() > MAX_REPLY - reply.len() {
+            return false;
+        }
+        dec.apply_keystream(&mut message);
+        reply.extend_from_slice(&message);
+        if reply.len() >= 4 {
+            let Some(length) = reply_length(&reply) else {
+                return false;
+            };
+            if reply.len() >= length {
+                return matches_res_pq(&request, &reply[..length]);
+            }
+        }
+    }
+    false
 }
 
 // ─── Individual probes ────────────────────────────────────────────────────────
@@ -567,7 +613,8 @@ pub async fn run_check_with_outbound(
     let requested = config.cf_domains.len()
         + cf_worker_domains.len()
         + config.mtproto_proxies.len()
-        + usize::from(config.check_listener);
+        + usize::from(config.check_listener)
+        + usize::from(config.relay);
 
     if requested == 0 {
         println!();
@@ -580,7 +627,7 @@ pub async fn run_check_with_outbound(
         return true;
     }
 
-    let mut all_ok = true;
+    let mut all_ok = !config.relay || crate::relay::check(config, outbound).await;
 
     // ── Cloudflare domain probes ──────────────────────────────────────────
     if !config.cf_domains.is_empty() {

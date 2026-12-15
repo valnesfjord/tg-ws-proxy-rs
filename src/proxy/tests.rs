@@ -21,11 +21,20 @@ fn client_handler_future_stays_compact() {
 
 #[test]
 fn session_long_bridges_only_retain_download_state() {
+    fn ws_size<P, S, F>(_: fn(ClientReader, ClientWriter, P, S) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
     fn size<P, F>(_: fn(ClientReader, ClientWriter, P) -> F) -> usize {
         std::mem::size_of::<F>()
     }
 
-    for (name, bytes) in [("WS", size(bridge_ws)), ("TCP/MTProxy", size(bridge_relay))] {
+    for (name, bytes) in [
+        (
+            "WS",
+            ws_size(bridge_ws::<tokio_tungstenite::MaybeTlsStream<TcpStream>>),
+        ),
+        ("TCP/MTProxy", size(bridge_relay)),
+    ] {
         assert!(bytes <= 4096, "{name} bridge grew to {bytes} bytes");
     }
 }
@@ -299,7 +308,7 @@ async fn upstream_frame_sizes(framing: WsFraming, payload: &[u8]) -> Vec<usize> 
             ClientWriter::new(writer, false),
             WsBridgeParams {
                 label: "127.0.0.1:1".parse().unwrap(),
-                ws,
+                observation: None,
                 framing,
                 relay_init,
                 ciphers,
@@ -307,6 +316,7 @@ async fn upstream_frame_sizes(framing: WsFraming, payload: &[u8]) -> Vec<usize> 
                 dc: 2,
                 is_media: false,
             },
+            ws,
         )
         .await;
     });

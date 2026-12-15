@@ -121,6 +121,37 @@ impl OutboundConnector {
         }
     }
 
+    /// Community zones can change DNS without a software update. Filter
+    /// resolved destinations before dialing, without a second DNS lookup.
+    /// A configured upstream proxy is trusted to enforce its own DNS policy.
+    pub(crate) async fn connect_public(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> std::io::Result<TcpStream> {
+        if !self.connects_directly(host, port) {
+            return self
+                .connect(host, port, timeout)
+                .await
+                .map_err(std::io::Error::other);
+        }
+        tokio::time::timeout(timeout, async {
+            let mut last = std::io::Error::other("no public destination");
+            for addr in lookup_host((host, port))
+                .await?
+                .filter(|a| crate::relay::allowed_ip(a.ip()))
+            {
+                match self.connect_tcp(&addr.ip().to_string(), port).await {
+                    Ok(tcp) => return Ok(tcp),
+                    Err(e) => last = std::io::Error::other(e),
+                }
+            }
+            Err(last)
+        })
+        .await?
+    }
+
     fn should_bypass(&self, target_host: &str, target_port: u16) -> bool {
         self.config
             .no_proxy

@@ -21,7 +21,7 @@ version_code = 209000
 # the root package the only thing a bare build/test/clippy touches; the Android
 # Gradle task asks for the shim by name with `-p`.
 [workspace]
-members = ["crates/android-jni"]
+members = ["crates/android-jni", "crates/relay-coordinator"]
 default-members = ["."]
 
 [[bin]]
@@ -29,6 +29,13 @@ name = "tg-ws-proxy"
 path = "src/main.rs"
 
 [dependencies]
+ring = "0.17"
+snow = { version = "0.10.3", default-features = false, features = ["std", "ring-accelerated"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # Multiplexed Cloudflare media requests.
 h2 = "0.4"
 http = "1"
@@ -116,7 +123,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-serde_json = "1"
 tokio = { version = "1", features = ["process", "signal"] }
 
 [dev-dependencies]
@@ -127,3 +133,12 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[features]
+# Isolated integration fixtures only. Never enable on distributed binaries.
+relay-lab = []
+
+[[example]]
+name = "relay-lab"
+path = "tests/relay-lab/fixture.rs"
+required-features = ["relay-lab"]
