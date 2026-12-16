@@ -269,6 +269,7 @@ start_service() {
 		procd_append_param env PATH=/usr/sbin:/usr/bin:/sbin:/bin
 		append_list_env transparent_interface TG_TRANSPARENT_INTERFACE
 		append_env transparent_mark TG_TRANSPARENT_MARK
+		append_list_env transparent_allow_mark TG_TRANSPARENT_ALLOW_MARK
 		append_list_env socks_dc TG_SOCKS_DC
 	fi
 	if [ "$transparent" -eq 0 ] || [ -n "$transparent_port" ]; then

@@ -341,6 +341,7 @@ CFG[main.transparent_mark]=0x04000000
 CFG[main.socks_enabled]=1
 CFG[main.listen_faketls_domain]=example.org
 LISTS[main.transparent_interface]=$'br-lan\nbr-guest'
+LISTS[main.transparent_allow_mark]=$'0x100\n0x200\n0x40000100'
 LISTS[main.socks_dc]='-2:149.154.167.222'
 TEST_UID=32768 TEST_GID=32768 TEST_GROUP_GID=32768 TEST_GROUPS=32768 TEST_BIND_CAP_AVAILABLE=1
 start_service
@@ -350,6 +351,7 @@ has_env 'TG_TRANSPARENT=true'
 has_env 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
 has_env 'TG_TRANSPARENT_INTERFACE=br-lan,br-guest'
 has_env 'TG_TRANSPARENT_MARK=0x04000000'
+has_env 'TG_TRANSPARENT_ALLOW_MARK=0x100,0x200,0x40000100'
 has_env 'TG_SOCKS_DC=-2:149.154.167.222'
 if has_env 'TG_SOCKS_ENABLED=true' || has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.org'; then
     printf 'FAIL: transparent service enabled a second listener\n' >&2

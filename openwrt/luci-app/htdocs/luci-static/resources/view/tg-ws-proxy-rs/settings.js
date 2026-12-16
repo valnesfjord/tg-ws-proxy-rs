@@ -521,6 +521,12 @@ return view.extend({
 		o.depends('transparent', '1');
 		o.retain = true;
 
+		o = s.taboption('general', form.DynamicList, 'transparent_allow_mark', _('Allowed incoming packet marks'),
+			_('Also intercept Telegram traffic with these exact packet marks, for example 0x100 and 0x200 for mwan3. Enter one per line. Leave empty to intercept only unmarked traffic.'));
+		o.validate = validateFirewallMark;
+		o.depends('transparent', '1');
+		o.retain = true;
+
 		o = addValue(s, 'general', 'host', _('Listen address'), null,
 			'ipaddr', '0.0.0.0', '0.0.0.0');
 		o.rmempty = false;

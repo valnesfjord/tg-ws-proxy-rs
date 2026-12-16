@@ -67,6 +67,7 @@ grep -Fq "const BINARY = '/usr/bin/tg-ws-proxy-rs';" "$VIEW" || fail 'version pr
 grep -Fq "fs.exec(BINARY, ['--version'])" "$VIEW" || fail 'installed version is not shown'
 grep -Fq "fs.exec('/bin/netstat', ['-lnt'])" "$VIEW" || fail 'a port held by another program is not diagnosed'
 grep -Fq "form.DynamicList, 'cf_worker_domain'" "$VIEW" || fail 'Worker domains are not repeatable'
+grep -Fq "form.DynamicList, 'transparent_allow_mark'" "$VIEW" || fail 'incoming packet marks are not repeatable'
 for action in start stop restart; do
     grep -Fq "'$action'" "$VIEW" || fail "$action action is missing"
 done

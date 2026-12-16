@@ -219,6 +219,11 @@ pub struct Config {
         default_value_t = DEFAULT_TRANSPARENT_MARK, value_parser = parse_transparent_mark)]
     pub transparent_mark: u32,
 
+    /// Also intercept exact incoming packet marks (e.g. mwan3 WANs). Repeat or separate with commas.
+    #[arg(long, value_name = "MARK", env = "TG_TRANSPARENT_ALLOW_MARK",
+        value_delimiter = ',', value_parser = parse_firewall_mark)]
+    pub transparent_allow_mark: Vec<u32>,
+
     /// Enable a separate, unauthenticated Telegram-only SOCKS5 listener.
     #[arg(long, env = "TG_SOCKS_ENABLED")]
     pub socks_enabled: bool,
