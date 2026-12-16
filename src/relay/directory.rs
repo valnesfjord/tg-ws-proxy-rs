@@ -163,6 +163,7 @@ impl Directory {
             fs::rename(tmp, self.cache())?;
         }
         *current = m;
+        self.preferred.store(0, Ordering::Relaxed);
         Ok(())
     }
     pub async fn refresh(&self, out: &OutboundConnector) {
@@ -210,6 +211,14 @@ impl Directory {
                 Ok(Err(e)) => error = e,
                 Err(_) => error = io::ErrorKind::TimedOut.into(),
             }
+            // A caller can cancel before we reach the last replica. Remember
+            // progress without undoing a concurrent request's successful pick.
+            let _ = self.preferred.compare_exchange(
+                index,
+                (index + 1) % m.endpoints.len(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
         Err(error)
     }

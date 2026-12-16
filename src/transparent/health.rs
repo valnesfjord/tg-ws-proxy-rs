@@ -108,6 +108,7 @@ enum Probe {
     Cf(usize),
     Worker(usize),
     Mtproto(usize),
+    Relay,
     Ws,
 }
 
@@ -118,6 +119,7 @@ struct DcResult {
     cf: Vec<(usize, Duration)>,
     worker_ok: usize,
     mtproto_ok: usize,
+    relay: bool,
     ws: bool,
 }
 
@@ -134,6 +136,7 @@ impl Survey {
                 || !result.cf.is_empty()
                 || result.worker_ok > 0
                 || result.mtproto_ok > 0
+                || result.relay
                 || result.ws
         })
     }
@@ -242,8 +245,11 @@ async fn measure(
         } else {
             0
         };
-        (0..workers)
-            .map(Probe::Worker)
+        let relay = runtime.relay.is_some() && tier_enabled(config, dc, UpstreamTier::Relay);
+        relay
+            .then_some(Probe::Relay)
+            .into_iter()
+            .chain((0..workers).map(Probe::Worker))
             .chain((0..proxies).map(Probe::Mtproto))
             .map(move |probe| (dc, probe))
     });
@@ -273,6 +279,7 @@ async fn measure(
             }
             Probe::Worker(_) => result.worker_ok += usize::from(elapsed.is_some()),
             Probe::Mtproto(_) => result.mtproto_ok += usize::from(elapsed.is_some()),
+            Probe::Relay => result.relay = elapsed.is_some(),
             Probe::Ws => result.ws = elapsed.is_some(),
         }
     }
@@ -352,6 +359,15 @@ async fn run_probe(dc: i16, probe: Probe, config: &Config, runtime: &Runtime) ->
                     .await
                     .unwrap_or(false)
             }
+            Probe::Relay => {
+                let Some(client) = runtime.relay.as_ref() else {
+                    return false;
+                };
+                let Some(opened) = Box::pin(client.open(runtime.outbound(), dc)).await else {
+                    return false;
+                };
+                probe_ws(dc, opened.ws).await
+            }
             Probe::Ws => {
                 let Some(ip) = runtime.direct_dc_target(config, dc_id) else {
                     return false;
@@ -428,7 +444,7 @@ pub(crate) async fn check(config: &Config, runtime: &Runtime) -> bool {
                 format!("{} ({}ms)", config.cf_domains[*index], duration.as_millis())
             });
             println!(
-                "  DC{}{}  TCP {}/{}  direct WS {}  CF {}  Worker {}  MTProto {}",
+                "  DC{}{}  TCP {}/{}  direct WS {}  CF {}  Worker {}  MTProto {}{}",
                 dc.unsigned_abs(),
                 if dc < 0 { " media" } else { "" },
                 result.tcp_ok,
@@ -437,6 +453,13 @@ pub(crate) async fn check(config: &Config, runtime: &Runtime) -> bool {
                 domain.as_deref().unwrap_or("—"),
                 result.worker_ok,
                 result.mtproto_ok,
+                if runtime.relay.is_none() {
+                    ""
+                } else if result.relay {
+                    "  Relay OK"
+                } else {
+                    "  Relay —"
+                },
             );
         }
     }

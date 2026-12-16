@@ -23,7 +23,7 @@ struct Bundle {
     nodes: Vec<Candidate>,
     refresh: u64,
     // Keep full Unix timestamps on MIPS, which has no 64-bit atomics.
-    retry: Mutex<u64>,
+    retry: Mutex<Option<u64>>,
 }
 #[derive(Default)]
 struct History {
@@ -85,7 +85,7 @@ impl Client {
         if let Some(b) = cached.as_ref()
             && b.authority == current.coordinator
             && t < b.refresh
-            && t < *b.retry.lock().unwrap()
+            && b.retry.lock().unwrap().is_none_or(|retry| t < retry)
         {
             return Ok(b.clone());
         }
@@ -96,7 +96,19 @@ impl Client {
             dc,
             modes: self.transport.modes().to_vec(),
         };
-        let result: io::Result<Vec<Signed>> = self.directory.post(out, "/v1/lookup", &req).await;
+        // Reserve five seconds of the 12-second relay tier for a cold path.
+        let result: io::Result<Vec<Signed>> = timeout(
+            Duration::from_secs(7),
+            self.directory.post(out, "/v1/lookup", &req),
+        )
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        let t = now();
+        let m = self.directory.snapshot()?;
+        require(
+            m.coordinator == current.coordinator,
+            "coordinator changed during lookup",
+        )?;
         let tickets = match result {
             Ok(v) => v,
             Err(e) => {
@@ -104,12 +116,12 @@ impl Client {
                     && b.authority == current.coordinator
                     && t < b.refresh
                 {
-                    *b.retry.lock().unwrap() = t + 30;
+                    *b.retry.lock().unwrap() = Some(t + 30);
                     return Ok(b.clone());
                 }
                 *cached = Some(Arc::new(Bundle {
                     authority: current.coordinator,
-                    retry: (t + 5).into(),
+                    retry: Mutex::default(),
                     key,
                     nodes: vec![],
                     refresh: t + 5,
@@ -117,7 +129,6 @@ impl Client {
                 return Err(e);
             }
         };
-        let m = self.directory.snapshot()?;
         require(tickets.len() <= 3, "too many relays")?;
         let mut nodes = Vec::new();
         let mut refresh = m.expires.min(t + GRANT_TTL);
@@ -143,7 +154,7 @@ impl Client {
         }
         let bundle = Arc::new(Bundle {
             authority: m.coordinator,
-            retry: refresh.into(),
+            retry: Mutex::default(),
             key,
             nodes,
             refresh,
@@ -230,8 +241,8 @@ impl Client {
         }
         // A node may restart or fill up well before its grant expires.
         // Keep usable tickets when the coordinator itself is unreachable.
-        let mut retry = bundle.retry.lock().unwrap();
-        *retry = (*retry).min(now() + 5);
+        // An existing directory outage backoff takes precedence.
+        bundle.retry.lock().unwrap().get_or_insert(now() + 5);
         None
     }
 }

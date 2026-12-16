@@ -1,5 +1,41 @@
 use super::*;
 
+#[tokio::test]
+async fn cancelled_lookup_keeps_progress_past_failed_endpoints() {
+    crate::server::install_crypto_provider();
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let directory = Directory {
+        anchor: [1; 32],
+        current: RwLock::new(Manifest {
+            coordinator: [2; 32],
+            endpoints: vec![first.local_addr().unwrap(), second.local_addr().unwrap()],
+            certificate: hex::encode(cert.serialize_der().unwrap()),
+            version: 1,
+            expires: now() + 120,
+        }),
+        embedded: false,
+        preferred: AtomicUsize::new(0),
+    };
+    let out = OutboundConnector::direct();
+    let lookup = || directory.post::<bool>(&out, "/v1/lookup", &true);
+    tokio::select! {
+        result = lookup() => panic!("lookup unexpectedly completed: {result:?}"),
+        _ = async {
+            drop(first.accept().await.unwrap());
+            second.accept().await.unwrap()
+        } => {}
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("backup not reached"),
+    }
+    tokio::select! {
+        result = lookup() => panic!("lookup unexpectedly completed: {result:?}"),
+        _ = first.accept() => panic!("retried failed endpoint"),
+        _ = second.accept() => {}
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("backup not retried"),
+    }
+}
+
 fn sign(key: &Identity, m: &Manifest) -> String {
     Bootstrap {
         root: key.public(),

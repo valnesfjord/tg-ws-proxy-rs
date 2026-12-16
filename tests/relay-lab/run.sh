@@ -49,6 +49,9 @@ lab_check
 test "$(grep -c 'Tls Direct.*\[OK ' "$log")" -eq 2
 test "$(grep -c 'Faketls Direct.*\[OK ' "$log")" -eq 2
 lab_compose logs coordinator | grep 'DC-4 .*invalid Telegram resPQ'
+lab_compose run --rm client --quiet --transparent --relay --pinned-upstream relay --check >"$log"
+grep 'DC2  .*Relay OK' "$log"
+grep 'DC4 media .*Relay —' "$log"
 lab_compose stop -t 1 volunteer
 : >"$log"
 lab_media again >"$log" &
