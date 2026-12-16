@@ -30,16 +30,16 @@ impl Limits {
             self.counts.clear();
             self.minute = time / 60;
         }
-        for (addr, subnet, limit) in [(prefix(ip), true, 240), (ip, false, 36)] {
-            if self.counts.len() >= 65536 && !self.counts.contains_key(&(addr, subnet)) {
-                return false;
-            }
-            let n = self.counts.entry((addr, subnet)).or_default();
-            if *n >= limit {
-                return false;
-            }
-            *n += 1;
+        let host = (ip, false);
+        let net = (prefix(ip), true);
+        let requests = self.counts.get(&host).copied().unwrap_or(0);
+        let shared = self.counts.get(&net).copied().unwrap_or(0);
+        let new_keys = usize::from(requests == 0) + usize::from(shared == 0);
+        if requests >= 36 || shared >= 240 || self.counts.len() + new_keys > 65536 {
+            return false;
         }
+        self.counts.insert(host, requests + 1);
+        self.counts.insert(net, shared + 1);
         true
     }
 }
@@ -96,14 +96,16 @@ impl Route {
         };
         self.next = time + delay;
     }
-    fn weight(&self, time: u64, free: u16) -> f64 {
-        if !self.admitted
-            || self.streak == 0
-            || self
+    fn ready(&self, time: u64) -> bool {
+        self.admitted
+            && self.streak > 0
+            && self
                 .history
                 .back()
-                .is_none_or(|(t, _)| time.saturating_sub(*t) > 600)
-        {
+                .is_some_and(|(t, _)| time.saturating_sub(*t) <= 600)
+    }
+    fn weight(&self, time: u64, free: u16) -> f64 {
+        if !self.ready(time) {
             return 0.;
         }
         let mut latency = Vec::new();
@@ -153,6 +155,23 @@ struct Entry {
 impl Entry {
     fn eligible(&self, time: u64) -> bool {
         time < self.seen + LEASE && self.free > 0
+    }
+    // Registration groups exits by signed DC and transport. One bit per
+    // group covers any exit, a second covers clients who decline community TLS.
+    fn coverage(&self, time: u64) -> u64 {
+        let mut mask = 0;
+        for (i, exits) in self.routes.chunks_exact(self.node.exits.len()).enumerate() {
+            for r in exits {
+                if r.ready(time) {
+                    mask |= 1u64 << (2 * i);
+                    if !matches!(r.exit, Exit::Community(_)) {
+                        mask |= 2u64 << (2 * i);
+                        break;
+                    }
+                }
+            }
+        }
+        mask
     }
     fn choose(&self, req: &Lookup, time: u64) -> Option<(Grant, f64)> {
         for exit in &self.node.exits {
@@ -228,6 +247,18 @@ impl Registry {
             previous,
         }
     }
+    fn remember(&mut self, mut entry: Entry) {
+        entry.routes.retain(|route| !route.history.is_empty());
+        if entry.routes.is_empty() {
+            return;
+        }
+        if self.previous.len() >= MAX_NODES
+            && let Some(key) = self.previous.keys().next().copied()
+        {
+            self.previous.remove(&key);
+        }
+        self.previous.insert(entry.storage, entry.routes);
+    }
     pub fn register(&mut self, ip: IpAddr, msg: Announce, time: u64) -> io::Result<()> {
         require(
             allowed_ip(ip) && msg.node.valid() && time.abs_diff(msg.time) <= 30,
@@ -235,7 +266,7 @@ impl Registry {
         )?;
         if let Some(e) = self.entries.get_mut(&msg.node.id) {
             require(e.stamp < msg.time, "duplicate heartbeat")?;
-            if e.node == msg.node && e.ip == ip {
+            if e.node == msg.node && e.ip == ip && time < e.seen + LEASE {
                 e.free = msg.free;
                 e.seen = time;
                 e.stamp = msg.time;
@@ -250,9 +281,13 @@ impl Registry {
             count += usize::from(prefix(e.ip) == net);
         }
         require(
-            count < 8 && self.entries.len() < MAX_NODES,
+            count < 8
+                && (self.entries.len() < MAX_NODES || self.entries.contains_key(&msg.node.id)),
             "registration quota",
         )?;
+        if let Some(old) = self.entries.remove(&msg.node.id) {
+            self.remember(old);
+        }
         let storage: Key = Sha256::new()
             .chain_update(msg.node.id)
             .chain_update(ip.to_string())
@@ -268,7 +303,12 @@ impl Registry {
                         .iter()
                         .find(|p| p.dc == dc && p.mode == mode && p.exit == *exit)
                     {
-                        r.history = prev.history.clone();
+                        r.history.extend(
+                            prev.history
+                                .iter()
+                                .copied()
+                                .filter(|(at, _)| time.saturating_sub(*at) < WINDOW),
+                        );
                     }
                     routes.push(r);
                 }
@@ -303,20 +343,38 @@ impl Registry {
         prf.update(&(time / GRANT_TTL).to_be_bytes());
         // Bound address harvesting across DC, transport and client-key changes.
         let mut candidates = Vec::new();
-        for e in self.entries.values().filter(|e| {
-            e.verified
-                && e.eligible(time)
-                && e.ip != ip
-                && e.routes.iter().any(|r| r.admitted && r.streak > 0)
-        }) {
+        for e in self
+            .entries
+            .values()
+            .filter(|e| e.verified && e.eligible(time))
+        {
+            let mask = e.coverage(time);
+            if mask == 0 {
+                continue;
+            }
             let mut hash = prf.clone();
             hash.update(&e.node.id);
-            candidates.push((hash.finalize().into_bytes(), e));
+            candidates.push((hash.finalize().into_bytes(), e, mask));
         }
-        candidates.sort_unstable_by_key(|(hash, _)| *hash);
+        candidates.sort_unstable_by_key(|(hash, ..)| *hash);
+        // Keep one stable pool for every request in the subnet. Cover missing
+        // routes before filling the remaining places in the original order.
+        let mut covered = 0u64;
+        for slot in 0..6.min(candidates.len()) {
+            let Some(offset) = candidates[slot..]
+                .iter()
+                .position(|(_, _, mask)| mask & !covered != 0)
+            else {
+                break;
+            };
+            candidates[slot..=slot + offset].rotate_right(1);
+            covered |= candidates[slot].2;
+        }
         let mut choices = Vec::new();
-        for (_, e) in candidates.into_iter().take(6) {
-            if let Some((grant, weight)) = e.choose(req, time) {
+        for (_, e, _) in candidates.into_iter().take(6) {
+            if e.ip != ip
+                && let Some((grant, weight)) = e.choose(req, time)
+            {
                 let cost = -(1. - rand::random::<f64>()).ln() / weight;
                 choices.push((cost, grant));
             }
@@ -335,7 +393,13 @@ impl Registry {
     }
 
     pub fn schedule(&mut self, time: u64, slots: usize) -> Vec<Job> {
-        self.entries.retain(|_, e| e.seen + LEASE > time);
+        let expired: Vec<_> = self
+            .entries
+            .extract_if(|_, e| e.seen + LEASE <= time)
+            .collect();
+        for (_, entry) in expired {
+            self.remember(entry);
+        }
         let mut due: Vec<_> = self
             .entries
             .values_mut()

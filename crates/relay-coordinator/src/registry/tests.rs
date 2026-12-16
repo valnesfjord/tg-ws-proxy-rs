@@ -126,7 +126,10 @@ fn heartbeat_replay_hijack_and_mass_registration_are_limited() {
     for _ in 0..36 {
         assert!(limits.admit(client(), 101));
     }
-    assert!(!limits.admit(client(), 101));
+    for _ in 0..240 {
+        assert!(!limits.admit(client(), 101));
+    }
+    assert!(limits.admit([8, 8, 8, 9].into(), 101));
     assert!(limits.admit(client(), 120));
     for n in 1..=240 {
         assert!(limits.admit([2, 2, 2, n].into(), 120));
@@ -154,6 +157,64 @@ fn rotating_keys_in_a_subnet_does_not_dump_the_directory() {
 }
 
 #[test]
+fn subnet_pool_covers_direct_routes_without_expanding_on_consent() {
+    let mut reg = Registry::new(HashMap::new());
+    reg.secret = [1; 32];
+    register(&mut reg, 1);
+    let zone = tg_ws_proxy_rs::default_domains::fallback_domains().remove(0);
+    for id in 2..=7 {
+        let mut msg = entry(id, 100);
+        msg.node.exits = vec![Exit::Community(zone.clone())];
+        reg.register([1, 1, id, 1].into(), msg, 100).unwrap();
+        let e = reg.entries.get_mut(&[id; 32]).unwrap();
+        e.verified = true;
+        e.routes[0].observe(100, Some(1));
+        e.routes[0].observe(101, Some(1));
+    }
+    for subnet in 1..=255 {
+        let ip = [8, 8, subnet, 17].into();
+        let direct = reg.lookup(ip, &request(), 102).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].exit, Exit::Direct);
+    }
+    let mut seen = HashSet::from([[1; 32]]);
+    for n in 1..=100 {
+        let req = Lookup {
+            community: true,
+            client: rand::random(),
+            ..request()
+        };
+        let grants = reg.lookup([8, 8, 8, n].into(), &req, 103).unwrap();
+        assert_eq!(grants.len(), 3);
+        seen.extend(grants.iter().map(|g| g.node.id));
+    }
+    assert!(seen.len() <= 6);
+}
+
+#[test]
+fn restarts_keep_history_but_require_fresh_checks() {
+    let mut reg = Registry::new(HashMap::new());
+    register(&mut reg, 1);
+    let ip = [1, 1, 1, 1].into();
+    let mut msg = entry(1, 131);
+    msg.node.hello = [99; 32];
+    reg.register(ip, msg, 131).unwrap();
+    let node = &reg.entries[&[1; 32]];
+    assert_eq!(node.routes[0].history.len(), 2);
+    assert!(!node.verified && !node.routes[0].admitted);
+    assert!(reg.schedule(131 + LEASE, 1).is_empty());
+    reg.register(ip, entry(1, 222), 222).unwrap();
+    assert_eq!(reg.entries[&[1; 32]].routes[0].history.len(), 2);
+    assert!(reg.schedule(222, 1)[0].verify);
+    reg.register([1, 1, 1, 2].into(), entry(1, 260), 260)
+        .unwrap();
+    assert!(reg.entries[&[1; 32]].routes[0].history.is_empty());
+    reg.register(ip, entry(1, WINDOW + 300), WINDOW + 300)
+        .unwrap();
+    assert!(reg.entries[&[1; 32]].routes[0].history.is_empty());
+}
+
+#[test]
 fn a_probe_only_qualifies_its_original_descriptor_and_exit() {
     let mut reg = Registry::new(HashMap::new());
     let mut a = entry(1, 100);
@@ -169,12 +230,10 @@ fn a_probe_only_qualifies_its_original_descriptor_and_exit() {
     assert_eq!(job.route.exit, Exit::Worker);
     reg.register(client(), entry(1, 130), 130).unwrap();
     reg.complete(job, Some(12), 131);
-    assert!(
-        reg.entries[&[1; 32]]
-            .routes
-            .iter()
-            .all(|r| r.history.is_empty())
-    );
+    let updated = &reg.entries[&[1; 32]];
+    assert!(!updated.verified);
+    assert_eq!(updated.routes[0].history, [(101, None)]);
+    assert!(updated.routes[1..].iter().all(|r| r.history.is_empty()));
 }
 
 #[test]
