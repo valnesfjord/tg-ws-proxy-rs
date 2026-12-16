@@ -106,6 +106,13 @@ blocking marks out of the list and keep the interception bit unused.
 Unmarked traffic stays eligible. When TPROXY accepts the packet, the proxy
 sets its packet mark to `--transparent-mark` for local delivery and preserves
 the other connection mark bits. The list does not select an outbound WAN.
+
+If you restore connection marks before TPROXY, use a mask that excludes the
+interception bit. For example, with the default bit, copying the entire
+`ct mark` back to the packet can turn `0x100` into `0x01000100` after the
+first SYN. Later packets then bypass the proxy. The standard mwan3 rules
+already limit restoration to their WAN mask.
+
 Restart the service and reconnect Telegram to test a new connection.
 
 ## Installed files

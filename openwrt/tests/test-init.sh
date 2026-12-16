@@ -46,9 +46,10 @@ config_get_bool() {
 }
 config_list_foreach() {
     local section="$1" option="$2" callback="$3" value
+    [[ -v LISTS[$section.$option] ]] || return 0
     while IFS= read -r value; do
-        if [[ -n "$value" ]]; then "$callback" "$value"; fi
-    done <<< "${LISTS[$section.$option]-}"
+        "$callback" "$value"
+    done <<< "${LISTS[$section.$option]}"
 }
 procd_open_instance() { EVENTS+=("open:${1-}"); }
 procd_set_param() {
@@ -341,7 +342,7 @@ CFG[main.transparent_mark]=0x04000000
 CFG[main.socks_enabled]=1
 CFG[main.listen_faketls_domain]=example.org
 LISTS[main.transparent_interface]=$'br-lan\nbr-guest'
-LISTS[main.transparent_allow_mark]=$'0x100\n0x200\n0x40000100'
+LISTS[main.transparent_allow_mark]=$'\n0x100\n\n0x200\n0x40000100\n'
 LISTS[main.socks_dc]='-2:149.154.167.222'
 TEST_UID=32768 TEST_GID=32768 TEST_GROUP_GID=32768 TEST_GROUPS=32768 TEST_BIND_CAP_AVAILABLE=1
 start_service
@@ -359,6 +360,9 @@ if has_env 'TG_SOCKS_ENABLED=true' || has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.
 fi
 
 EVENTS=(); ENVS=()
+LISTS[main.transparent_allow_mark]=$'\n'
+# OpenWrt also exposes list entries as a space-separated scalar.
+CFG[main.transparent_allow_mark]=' '
 CFG[main.transparent_port]=443
 CFG[main.port]=1443
 CFG[main.secret]=00112233445566778899aabbccddeeff
@@ -368,6 +372,10 @@ has_env 'TG_TRANSPARENT_PORT=443'
 has_env 'TG_PORT=1443'
 has_env 'TG_SECRET=00112233445566778899aabbccddeeff'
 has_env 'TG_LISTEN_FAKETLS_DOMAIN=example.org'
+if [[ " ${ENVS[*]} " == *' TG_TRANSPARENT_ALLOW_MARK='* ]]; then
+    echo 'FAIL: empty mark list was passed to the proxy' >&2
+    exit 1
+fi
 if has_env 'TG_TRANSPARENT=true'; then
     echo 'FAIL: separate interception port selected standalone mode' >&2
     exit 1
