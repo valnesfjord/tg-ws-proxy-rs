@@ -13,6 +13,7 @@ const SERVICE = 'tg-ws-proxy-rs';
 const BINARY = '/usr/bin/tg-ws-proxy-rs';
 const INIT = '/etc/init.d/tg-ws-proxy-rs';
 const TRANSPARENT_STATUS = '/tmp/run/tg-ws-proxy-rs/transparent.json';
+const DEFAULT_TRANSPARENT_MARK = '0x01000000';
 // The upstream tg-ws-proxy package runs under this service name and listens on
 // 1443 by default, the same port as this one.
 const UPSTREAM_SERVICE = 'tg-ws-proxy';
@@ -189,13 +190,29 @@ function validateFirewallMark(sectionId, value) {
 	return _('Enter a 32-bit unsigned decimal or hexadecimal firewall mark (e.g. 0x100).');
 }
 
+function validateMarkOverlap(mark, incoming) {
+	const bit = Number(mark || DEFAULT_TRANSPARENT_MARK);
+	const marks = Array.isArray(incoming) ? incoming : [incoming];
+	return marks.some(value => (Number(value) & bit) !== 0)
+		? _('Incoming packet marks must leave the transparent firewall bit clear.') : true;
+}
+
 function validateTransparentMark(sectionId, value) {
+	const valid = validateFirewallMark(sectionId, value);
+	if (valid !== true)
+		return valid;
+	const mark = Number(value || DEFAULT_TRANSPARENT_MARK);
+	if (mark === 0 || (mark & (mark - 1)) !== 0)
+		return _('Enter a firewall mark with exactly one bit set.');
+	// DynamicList validates only the add-item input. Recheck existing rows on bit changes.
+	return validateMarkOverlap(mark, this.section.formvalue(sectionId, 'transparent_allow_mark'));
+}
+
+function validateIncomingMark(sectionId, value) {
 	const valid = validateFirewallMark(sectionId, value);
 	if (!value || valid !== true)
 		return valid;
-	const mark = Number(value);
-	return mark > 0 && (mark & (mark - 1)) === 0
-		? true : _('Enter a firewall mark with exactly one bit set.');
+	return validateMarkOverlap(this.section.formvalue(sectionId, 'transparent_mark'), value);
 }
 
 function validateDcIp(sectionId, value) {
@@ -516,8 +533,14 @@ return view.extend({
 		};
 
 		o = addValue(s, 'general', 'transparent_mark', _('Transparent firewall mark'),
-			_('Use one unused bit in decimal or hexadecimal.'), null, '0x01000000');
+			_('Use one unused bit in decimal or hexadecimal.'), null, DEFAULT_TRANSPARENT_MARK);
 		o.validate = validateTransparentMark;
+		o.depends('transparent', '1');
+		o.retain = true;
+
+		o = s.taboption('general', form.DynamicList, 'transparent_allow_mark', _('Allowed incoming packet marks'),
+			_('Also intercept Telegram traffic with these exact packet marks, for example 0x100 and 0x200 for mwan3. Enter one per line. Leave empty to intercept only unmarked traffic.'));
+		o.validate = validateIncomingMark;
 		o.depends('transparent', '1');
 		o.retain = true;
 

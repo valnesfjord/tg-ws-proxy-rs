@@ -64,8 +64,8 @@ service environment, set `--transparent-mark 0x04000000` or
 as the UCI option `transparent_mark`.
 
 Table `10443` contains only local routes for the Telegram destinations above. DNS and DoT
-on ports 53 and 853 use the router's DNS rules. An earlier policy that marks
-or destination-translates a connection takes precedence. The mode
+on ports 53 and 853 use the router's DNS rules. Earlier destination translation
+always takes precedence. By default, the proxy also skips marked packets. The mode
 uses `/var/run/tg-ws-proxy-rs` for the process lock, firewall ownership and
 route status. The OpenWrt service prepares that directory for its dedicated
 user. A failed apply is rolled back. After an abrupt exit, the next start
@@ -82,6 +82,38 @@ shortcut and how manual pins interact with it.
 On a Linux development host, `sudo bash tests/transparent-netns.sh
 path/to/tg-ws-proxy` verifies interception and rollback with local fake DCs in
 isolated namespaces. It requires iproute2, nftables, Python 3 and OpenSSL.
+
+### WAN selection with mwan3
+
+If mwan3 marks every LAN packet before interception, Telegram can stay on
+**Connecting** even when the router's own route checks succeed. To let the
+proxy handle Telegram traffic on selected WANs, add each incoming packet mark
+under **Allowed incoming packet marks** in LuCI. For example, on a router
+that uses `0x100` and `0x200`, add these lines to the main UCI section or
+set the equivalent CLI flag `--transparent-allow-mark 0x100,0x200`.
+
+```uci
+list transparent_allow_mark '0x100'
+list transparent_allow_mark '0x200'
+```
+
+Use the complete packet mark (`meta mark`) at the proxy's prerouting hook.
+The connection mark (`ct mark`) shown by conntrack can differ. For example,
+`0x100` only matches `0x100`. A packet marked `0x40000100` needs its own
+entry. Check what the extra bit means before allowing it. Leave VPN and
+blocking marks out of the list and keep the interception bit unused.
+
+Unmarked traffic stays eligible. When TPROXY accepts the packet, the proxy
+sets its packet mark to `--transparent-mark` for local delivery and preserves
+the other connection mark bits. The list does not select an outbound WAN.
+
+If you restore connection marks before TPROXY, use a mask that excludes the
+interception bit. For example, with the default bit, copying the entire
+`ct mark` back to the packet can turn `0x100` into `0x01000100` after the
+first SYN. Later packets then bypass the proxy. The standard mwan3 rules
+already limit restoration to their WAN mask.
+
+Restart the service and reconnect Telegram to test a new connection.
 
 ## Installed files
 

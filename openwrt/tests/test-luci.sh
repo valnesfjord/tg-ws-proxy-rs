@@ -17,6 +17,46 @@ for path in "$VIEW" "$MENU" "$ACL" "$UCITRACK" "$CONFIG" "$INIT" "$MAKEFILE"; do
 done
 
 node --check "$VIEW"
+node - "$VIEW" <<'JS'
+const assert = require('node:assert/strict');
+const source = require('node:fs').readFileSync(process.argv[2], 'utf8');
+const options = {};
+const fields = {};
+class FormMap {
+    section() {
+        return {
+            tab() {},
+            taboption(tab, type, name) {
+                return options[name] = { section: this, depends() {}, value() {} };
+            },
+            formvalue(id, name) { return fields[name]; }
+        };
+    }
+    render() {}
+}
+const load = new Function('form', 'view', 'L', 'rpc', '_', source);
+const view = load({ Map: FormMap }, { extend: v => v }, { hasViewPermission: () => true },
+    { declare() {} }, s => s);
+view.render([]);
+const incoming = value => options.transparent_allow_mark.validate('main', value);
+const interception = value => options.transparent_mark.validate('main', value);
+fields.transparent_mark = '';
+assert.equal(interception(''), true);
+assert.equal(incoming('0x40000100'), true);
+assert.notEqual(incoming('0x01000100'), true);
+assert.notEqual(incoming('0x100/0x3f00'), true);
+fields.transparent_mark = '256';
+assert.notEqual(incoming('0x40000100'), true);
+assert.equal(incoming('0x200'), true);
+fields.transparent_allow_mark = ['0x200', '0x01000100'];
+assert.notEqual(interception(''), true);
+assert.notEqual(interception('0x100'), true);
+assert.equal(interception('0x80000000'), true);
+assert.notEqual(interception('0x300'), true);
+fields.transparent_allow_mark = '0x80000100';
+assert.notEqual(interception('0x80000000'), true);
+assert.equal(interception(''), true);
+JS
 python3 - "$MENU" "$ACL" "$UCITRACK" <<'PY'
 import json, sys
 menu = json.load(open(sys.argv[1]))
@@ -67,6 +107,7 @@ grep -Fq "const BINARY = '/usr/bin/tg-ws-proxy-rs';" "$VIEW" || fail 'version pr
 grep -Fq "fs.exec(BINARY, ['--version'])" "$VIEW" || fail 'installed version is not shown'
 grep -Fq "fs.exec('/bin/netstat', ['-lnt'])" "$VIEW" || fail 'a port held by another program is not diagnosed'
 grep -Fq "form.DynamicList, 'cf_worker_domain'" "$VIEW" || fail 'Worker domains are not repeatable'
+grep -Fq "form.DynamicList, 'transparent_allow_mark'" "$VIEW" || fail 'incoming packet marks are not repeatable'
 for action in start stop restart; do
     grep -Fq "'$action'" "$VIEW" || fail "$action action is missing"
 done

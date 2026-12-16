@@ -81,6 +81,8 @@ append_bool_env() {
 }
 
 append_list_value() {
+	has_list=1
+	[ -n "$1" ] || return 0
 	if [ -n "$list_value" ]; then
 		list_value="$list_value,$1"
 	else
@@ -91,12 +93,13 @@ append_list_value() {
 append_list_env() {
 	local option="$1"
 	local env_name="$2"
+	local has_list=0
 	local list_value=""
 
 	config_list_foreach "$SECTION" "$option" append_list_value
 	# Preserve compatibility with packages that stored this repeatable value as
 	# a scalar UCI option before it became a DynamicList.
-	if [ -z "$list_value" ]; then
+	if [ "$has_list" -eq 0 ]; then
 		config_get list_value "$SECTION" "$option"
 	fi
 	if [ -n "$list_value" ]; then
@@ -269,6 +272,7 @@ start_service() {
 		procd_append_param env PATH=/usr/sbin:/usr/bin:/sbin:/bin
 		append_list_env transparent_interface TG_TRANSPARENT_INTERFACE
 		append_env transparent_mark TG_TRANSPARENT_MARK
+		append_list_env transparent_allow_mark TG_TRANSPARENT_ALLOW_MARK
 		append_list_env socks_dc TG_SOCKS_DC
 	fi
 	if [ "$transparent" -eq 0 ] || [ -n "$transparent_port" ]; then
