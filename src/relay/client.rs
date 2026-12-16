@@ -22,7 +22,8 @@ struct Bundle {
     key: Identity,
     nodes: Vec<Candidate>,
     refresh: u64,
-    retry: std::sync::atomic::AtomicU64,
+    // Keep full Unix timestamps on MIPS, which has no 64-bit atomics.
+    retry: Mutex<u64>,
 }
 #[derive(Default)]
 struct History {
@@ -84,7 +85,7 @@ impl Client {
         if let Some(b) = cached.as_ref()
             && b.authority == current.coordinator
             && t < b.refresh
-            && t < b.retry.load(std::sync::atomic::Ordering::Relaxed)
+            && t < *b.retry.lock().unwrap()
         {
             return Ok(b.clone());
         }
@@ -103,7 +104,7 @@ impl Client {
                     && b.authority == current.coordinator
                     && t < b.refresh
                 {
-                    b.retry.store(t + 30, std::sync::atomic::Ordering::Relaxed);
+                    *b.retry.lock().unwrap() = t + 30;
                     return Ok(b.clone());
                 }
                 *cached = Some(Arc::new(Bundle {
@@ -229,9 +230,8 @@ impl Client {
         }
         // A node may restart or fill up well before its grant expires.
         // Keep usable tickets when the coordinator itself is unreachable.
-        bundle
-            .retry
-            .fetch_min(now() + 5, std::sync::atomic::Ordering::Relaxed);
+        let mut retry = bundle.retry.lock().unwrap();
+        *retry = (*retry).min(now() + 5);
         None
     }
 }
