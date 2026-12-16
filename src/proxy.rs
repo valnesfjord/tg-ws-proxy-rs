@@ -48,7 +48,8 @@ use crate::faketls::{
 };
 use crate::inbound::mtproto::MtProto;
 use crate::inbound::{
-    self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, INITIAL_READ_BUF_SIZE, Session,
+    self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, INITIAL_READ_BUF_SIZE,
+    LocalSession as Session,
 };
 use crate::outbound::OutboundConnector;
 use crate::pool::{CfTarget, CfTier, WsPool};
@@ -516,28 +517,36 @@ async fn select_bridge(
                 );
             })));
         }
-        Upstream::Ws { ws, framing } => {
+        connected @ (Upstream::Ws { .. } | Upstream::Relay(_)) => {
             let relay_init = generate_relay_init(proto, dc_idx);
             let (tg_enc, tg_dec) = build_raw_ciphers(&relay_init);
-            return Some(Box::pin(bridge_ws(
-                reader,
-                writer,
-                WsBridgeParams {
-                    label,
-                    ws,
-                    framing,
-                    relay_init,
-                    ciphers: BridgeCiphers {
-                        clt_dec: ClientCipher(clt_dec),
-                        clt_enc: ClientCipher(clt_enc),
-                        tg_enc,
-                        tg_dec,
-                    },
-                    proto,
-                    dc: dc_id,
-                    is_media,
-                },
-            )));
+            let ciphers = BridgeCiphers {
+                clt_dec: ClientCipher(clt_dec),
+                clt_enc: ClientCipher(clt_enc),
+                tg_enc,
+                tg_dec,
+            };
+            let mut params = WsBridgeParams {
+                label,
+                framing: WsFraming::Packets,
+                relay_init,
+                ciphers,
+                proto,
+                dc: dc_id,
+                is_media,
+                observation: None,
+            };
+            return match connected {
+                Upstream::Ws { ws, framing } => {
+                    params.framing = framing;
+                    Some(Box::pin(bridge_ws(reader, writer, params, ws)))
+                }
+                Upstream::Relay(opened) => {
+                    params.observation = Some(opened.observation);
+                    Some(Box::pin(bridge_ws(reader, writer, params, opened.ws)))
+                }
+                _ => unreachable!(),
+            };
         }
         Upstream::Mtproto(conn) => {
             let kind = if conn.faketls {
@@ -583,6 +592,7 @@ async fn select_bridge(
 // connect path for one move per connection.
 #[allow(clippy::large_enum_variant)]
 enum Upstream {
+    Relay(Box<crate::relay::Opened>),
     H2(Arc<crate::cf_h2::Lane>),
     /// A WebSocket to Telegram — direct, via the Cloudflare proxy, or through
     /// a Cloudflare Worker tunnel.  See [`WsFraming`] for why the two are not
@@ -816,6 +826,11 @@ impl Route<'_> {
                         return Some(upstream);
                     }
                 }
+                UpstreamTier::Relay => {
+                    if let Some(upstream) = self.volunteer().await {
+                        return Some(upstream);
+                    }
+                }
                 UpstreamTier::Cfworker => {
                     let Some(dst) = self
                         .runtime
@@ -893,6 +908,7 @@ impl Route<'_> {
         target_ip: Option<&str>,
     ) -> bool {
         tiers[from..].iter().any(|tier| match tier {
+            UpstreamTier::Relay => self.runtime.relay.is_some(),
             UpstreamTier::Ws => target_ip.is_some(),
             UpstreamTier::Cfworker => !self.config.cf_worker_domains().is_empty(),
             UpstreamTier::Cfproxy => !self.config.cf_domains.is_empty(),
@@ -901,12 +917,30 @@ impl Route<'_> {
         })
     }
 
-    /// The Cloudflare Worker → Cloudflare proxy → upstream MTProto ladder,
+    async fn volunteer(&self) -> Option<Upstream> {
+        let client = self.runtime.relay.as_ref()?;
+        let opened = tokio::time::timeout(
+            Duration::from_secs(12),
+            Box::pin(client.open(self.runtime.outbound(), self.dc_idx)),
+        )
+        .await
+        .ok()??;
+        info!(
+            "[{}] DC{}{} → volunteer relay",
+            self.label, self.dc, self.media
+        );
+        Some(Upstream::Relay(Box::new(opened)))
+    }
+
+    /// Volunteer → Cloudflare Worker → Cloudflare proxy → upstream MTProto ladder,
     /// shared by both entry points into the fallback chain.
     ///
     /// `dst` is the Telegram DC IP the Worker should open its TCP tunnel to.
     /// Returns `None` when every configured tier failed or was skipped.
     async fn fallback_chain(&self, dst: &str, reason: &str) -> Option<Upstream> {
+        if let Some(upstream) = self.volunteer().await {
+            return Some(upstream);
+        }
         if let Some(upstream) = self.cf_tiers(dst, reason).await {
             return Some(upstream);
         }
@@ -989,7 +1023,8 @@ impl Route<'_> {
 
     /// Whether anything other than the direct WebSocket path is configured.
     fn has_fallback(&self) -> bool {
-        !self.config.cf_worker_domains().is_empty()
+        self.runtime.relay.is_some()
+            || !self.config.cf_worker_domains().is_empty()
             || !self.config.cf_domains.is_empty()
             || !self.config.mtproto_proxies.is_empty()
     }
@@ -1480,7 +1515,7 @@ impl Route<'_> {
 /// ```
 struct WsBridgeParams {
     label: SocketAddr,
-    ws: TgWsStream,
+    observation: Option<crate::relay::Observation>,
     framing: WsFraming,
     relay_init: [u8; 64],
     ciphers: BridgeCiphers,
@@ -1492,14 +1527,15 @@ struct WsBridgeParams {
 // Spawn before building the download future so it never reserves room for
 // the upload ciphers or the unsplit WebSocket. The cancellation guard must
 // already own the task if the bridge is dropped before its first poll.
-fn bridge_ws(
+fn bridge_ws<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     reader: ClientReader,
     writer: ClientWriter,
     params: WsBridgeParams,
+    ws: tokio_tungstenite::WebSocketStream<S>,
 ) -> impl Future<Output = ()> {
     let WsBridgeParams {
         label,
-        ws,
+        observation,
         framing,
         relay_init,
         ciphers,
@@ -1620,6 +1656,13 @@ fn bridge_ws(
 
         let closed_by = join_bridge(upload, download).await;
         let bytes_up = *bytes_up.lock().unwrap();
+        if let Some(obs) = observation {
+            obs.finished(
+                bytes_down,
+                start.elapsed(),
+                matches!(closed_by, ClosedBy::Upstream),
+            );
+        }
 
         log_session_closed(
             label, dc, is_media, "WS", closed_by, bytes_up, bytes_down, start,

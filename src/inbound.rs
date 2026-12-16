@@ -45,7 +45,12 @@ use crate::runtime::Runtime;
 
 /// A client whose inbound handshake is done, in the only terms the routing
 /// and bridging core needs.
-pub(crate) struct Session {
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Session {
+    Local(LocalSession),
+    Volunteer(crate::relay::Tunnel),
+}
+pub(crate) struct LocalSession {
     pub(crate) reader: ClientReader,
     pub(crate) writer: ClientWriter,
     pub(crate) transport: Option<MtprotoTransport>,
@@ -75,15 +80,16 @@ impl Session {
         writer: ClientWriter,
         transport: MtprotoTransport,
     ) -> Self {
-        Self {
+        Self::Local(LocalSession {
             reader,
             writer,
             transport: Some(transport),
             #[cfg(target_os = "linux")]
             intercepted: None,
-        }
+        })
     }
-
+}
+impl LocalSession {
     pub(crate) fn track_activity(&mut self) -> ClientActivity {
         let activity = ClientActivity(Arc::new(Mutex::new(Instant::now())));
         self.reader.tcp.activity = Some(activity.clone());
@@ -207,9 +213,16 @@ pub(crate) async fn serve<I: Inbound>(
         match tokio::time::timeout(timeout, inbound.handshake(stream, peer, &config, &runtime))
             .await
         {
-            Ok(Ok(session)) => {
-                Either::Left(proxy::serve_session(peer, session, config, pool, runtime))
+            Ok(Ok(Session::Volunteer(tunnel))) => {
+                Either::Left(Either::Right(Box::pin(async move {
+                    if let Err(e) = tunnel.serve(runtime).await {
+                        debug!("Volunteer tunnel closed: {e}");
+                    }
+                })))
             }
+            Ok(Ok(Session::Local(session))) => Either::Left(Either::Left(proxy::serve_session(
+                peer, session, config, pool, runtime,
+            ))),
             Ok(Err(Reject::Drain(reader, writer))) => Either::Right(Either::Left(async move {
                 let _writer = writer;
                 reader.drain(idle_timeout).await;
@@ -301,6 +314,12 @@ pub(crate) fn planned(config: &Config) -> Result<Vec<Planned>, String> {
                 listeners.push(Planned::new(addr, transparent::Transparent));
             }
         }
+    }
+    if let Some(addr) = config.relay_listen {
+        if cfg!(target_os = "android") || config.interception_port().is_some() {
+            return Err("relay listener unavailable".into());
+        }
+        listeners.push(Planned::new(addr, crate::relay::Listener));
     }
     Ok(listeners)
 }

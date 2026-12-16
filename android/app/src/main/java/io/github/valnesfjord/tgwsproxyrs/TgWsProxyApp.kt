@@ -18,6 +18,7 @@ class TgWsProxyApp : Application() {
         // Set the CLI's fallback before loading JNI. Explicit --secret values
         // still take precedence for starts from the activity, tile and boot.
         Os.setenv("TG_SECRET", secret, false)
+        Os.setenv("TG_RELAY_STATE_DIR", filesDir.resolve("relay").absolutePath, true)
         NativeProxy.load()
         ProxyBridge.syncFromNative()
     }

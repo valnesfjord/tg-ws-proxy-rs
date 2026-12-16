@@ -168,7 +168,42 @@ pub async fn run_with_listen(
     } else {
         runtime
     };
+    let mut runtime = runtime;
+    let directory = if config.relay || config.relay_listen.is_some() {
+        let invalid = |e: std::io::Error| RunError::InvalidOutbound(format!("relay: {e}"));
+        let directory = crate::relay::Directory::load(&config).map_err(invalid)?;
+        if config.relay {
+            info!(
+                "Volunteer routing enabled ({:?}). The coordinator and volunteer see your IP.",
+                config.relay_transport
+            );
+            if config.relay_allow_default_domains {
+                warn!(
+                    "Community exits enabled. Cloudflare terminates WebSocket TLS for these routes."
+                );
+            }
+            runtime.relay = Some(crate::relay::Client::new(directory.clone(), &config));
+        }
+        if let Some(addr) = config.relay_listen {
+            info!(
+                "Volunteering on {addr} with {:?} exits, {} slots, {} Mbit/s combined. Your public IP is shared with clients.",
+                config.relay_egress, config.relay_max_connections, config.relay_bandwidth
+            );
+            runtime.volunteer = Some(
+                crate::relay::Volunteer::new(&config, directory.clone(), addr).map_err(invalid)?,
+            );
+        }
+        Some(directory)
+    } else {
+        None
+    };
     let runtime = Arc::new(runtime);
+    let _refresh = directory.map(|directory| {
+        let runtime = runtime.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            directory.refresh(runtime.outbound()).await
+        }))
+    });
 
     tokio::pin!(shutdown);
 
@@ -181,7 +216,10 @@ pub async fn run_with_listen(
     // A failed fetch serves from the built-in list and, once serving, keeps
     // retrying in the background — see `default_domains::refetch_delays`.
     let mut refetch_onto = None;
-    if config.default_domains && config.interception_port().is_some() && !config.check {
+    if config.default_domains
+        && (config.interception_port().is_some() || config.relay)
+        && !config.check
+    {
         // The router can boot before WAN or DNS is ready. Start serving with
         // the embedded list and let the existing refresh task replace it.
         refetch_onto = Some(config.cf_domains.clone());
@@ -343,6 +381,9 @@ pub async fn run_with_listen(
             socks_addr = Some(bound);
         }
     }
+    // planned() appends the volunteer socket last. A saturated public socket
+    // must not delay local clients or spend their semaphore permits.
+    let volunteer_listener = config.relay_listen.and_then(|_| listeners.pop());
     let mut listeners = Listeners::new(listeners);
 
     // ── FD budget & effective max_connections ────────────────────────────
@@ -351,13 +392,17 @@ pub async fn run_with_listen(
     // pool_size × dc_buckets × 2 FDs (idle + one in-flight refill per bucket).
     // Auto-compute a safe default when the user has not set --max-connections,
     // so the proxy stays within the process's soft file-descriptor limit.
+    let reserved = volunteer_listener
+        .as_ref()
+        .map_or(0, |_| 2 * usize::from(config.relay_max_connections) + 2);
     let fd_limit = soft_nofile_limit();
+    let local_limit = fd_limit.saturating_sub(reserved);
     let dc_redirects = runtime.direct_dc_redirects(&config);
     // Include currently unroutable targets: IPv6 can come up after startup.
     let dc_buckets = config.dc_redirects().len() * 2; // non-media + media per DC
     let max_connections = match config.max_connections {
         Some(n) => {
-            let safe = auto_max_connections(fd_limit, config.pool_size, dc_buckets);
+            let safe = auto_max_connections(local_limit, config.pool_size, dc_buckets);
             if n > safe {
                 warn!(
                     "max-connections={} may exceed the safe limit for this system's \
@@ -368,7 +413,7 @@ pub async fn run_with_listen(
             }
             n
         }
-        None => auto_max_connections(fd_limit, config.pool_size, dc_buckets),
+        None => auto_max_connections(local_limit, config.pool_size, dc_buckets),
     };
 
     // ── Print startup banner ──────────────────────────────────────────────
@@ -551,6 +596,34 @@ pub async fn run_with_listen(
     // Shared for the rest of the process: every connection reads the same
     // settings, so they are behind one `Arc` instead of a per-connection clone.
     let config = Arc::new(config);
+    let _volunteer = volunteer_listener.map(|listener| {
+        let v = runtime.volunteer.as_ref().unwrap().clone();
+        let runtime = runtime.clone();
+        let config = config.clone();
+        let pool = pool.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let _heartbeat = AbortOnDrop(tokio::spawn(v.clone().run(runtime.clone())));
+            let mut active = tokio::task::JoinSet::new();
+            let mut public = Listeners::new(vec![listener]);
+            loop {
+                tokio::select! {
+                    _ = active.join_next(), if !active.is_empty() => {}
+                    (_, accepted) = public.accept() => {
+                        let Ok((stream, peer)) = accepted else {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        };
+                        let Some(permit) = v.permit() else { continue };
+                        let (config, pool, runtime) = (config.clone(), pool.clone(), runtime.clone());
+                        active.spawn(async move {
+                            let _permit = permit;
+                            inbound::serve(&crate::relay::Listener, stream, peer, config, pool, runtime).await;
+                        });
+                    }
+                }
+            }
+        }))
+    });
     // Connections take their settings from here, so a re-fetched domain list
     // reaches every connection accepted after it lands.
     let (config_tx, config_rx) = watch::channel(Arc::clone(&config));

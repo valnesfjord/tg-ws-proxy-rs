@@ -21,3 +21,8 @@ android/keystore.properties
 *.keystore
 *.iml
 android/captures/
+
+# Local volunteer state and coordinator credentials
+.tg-ws-relay/
+/relay-directory/
+*.pk8

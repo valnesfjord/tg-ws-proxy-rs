@@ -927,3 +927,40 @@ fn pool_renewal_and_faketls_options_parse() {
     assert!(cfg.faketls_mask);
     assert_eq!(cfg.faketls_replay_cache_size, 100);
 }
+
+#[test]
+fn volunteer_listener_is_separate_and_local_proxy_stays_private() {
+    let c = Config::try_from_cli_line("--relay-listen 0.0.0.0:4443").unwrap();
+    assert_eq!(c.bind_host(), "127.0.0.1");
+    assert_eq!(c.link_host(), "127.0.0.1");
+    assert!(!c.relay);
+    assert!(!c.relay_allow_default_domains);
+    assert_eq!(c.relay_max_connections, 8);
+    assert_eq!(c.relay_bandwidth, 5);
+    assert_eq!(c.relay_egress, vec![tg_ws_proxy_rs::relay::Egress::Direct]);
+    assert!(Config::try_from_cli_line("--relay-listen 0.0.0.0:4443 --check").is_err());
+    assert!(Config::try_from_cli_line("--relay --relay-max-connections 0").is_err());
+    assert!(Config::try_from_cli_line("--relay-allow-default-domains").is_err());
+    assert!(Config::try_from_cli_line("--relay-faketls-sni site.test").is_err());
+    let links = tg_ws_proxy_rs::server::connection_links(&c).unwrap();
+    assert_eq!(links.len(), 1);
+    assert!(!links[0].contains("4443"));
+}
+
+#[test]
+fn relay_requires_explicit_opt_in_even_with_community_domains() {
+    let c = Config::try_from_cli_line("--default-domains --pinned-upstream relay").unwrap();
+    assert!(c.validate_pinned_upstreams().is_err());
+    let c = Config::try_from_cli_line(
+        "--relay --pinned-upstream relay,tcp --pinned-media-upstream relay --default-domains",
+    )
+    .unwrap();
+    c.validate_pinned_upstreams().unwrap();
+    assert_eq!(c.forced_upstreams(true).unwrap(), &[UpstreamTier::Relay]);
+    assert_eq!(
+        c.forced_upstreams(false).unwrap(),
+        &[UpstreamTier::Relay, UpstreamTier::Tcp]
+    );
+    assert!(!c.relay_allow_default_domains);
+    assert!(c.relay_listen.is_none());
+}

@@ -6,3 +6,7 @@ target/
 Dockerfile
 .dockerignore
 *.log
+
+.tg-ws-relay/
+relay-directory/
+**/*.pk8

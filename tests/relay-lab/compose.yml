@@ -1,0 +1,107 @@
+# No published ports. The outside route is enabled only for the live DC probe.
+x-base: &base
+  image: ${RELAY_LAB_IMAGE:-alpine:3}
+  volumes:
+    - ${RELAY_LAB_BIN:?set RELAY_LAB_BIN}:/bin-lab:ro
+    - public:/public:ro
+  environment: &env
+    TG_RELAY_BOOTSTRAP: /public/bootstrap.txt
+    TG_RELAY_STATE_DIR: /tmp/state
+    TG_RELAY_LAB_MOCK: ${RELAY_MOCK:-1}
+
+x-volunteer: &node
+  <<: *base
+  depends_on:
+    coordinator:
+      condition: service_healthy
+  entrypoint: ["/bin-lab/tg-ws-proxy"]
+  command: ["--relay-listen", "0.0.0.0:4443", "--pool-size", "0", "--quiet"]
+
+services:
+  coordinator:
+    <<: *base
+    networks:
+      default:
+        ipv4_address: 172.30.99.2
+    volumes:
+      - ${RELAY_LAB_BIN}:/bin-lab:ro
+      - public:/public
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        cd /tmp
+        if [ ! -e relay-directory/bootstrap.txt ]; then
+          /bin-lab/tg-ws-relay-coordinator init --endpoint 172.30.99.2:8443
+        fi
+        cp relay-directory/bootstrap.txt /public/
+        exec /bin-lab/tg-ws-relay-coordinator serve --listen 0.0.0.0:8443
+    healthcheck:
+      test: ["CMD", "test", "-s", "/public/bootstrap.txt"]
+      interval: 1s
+      timeout: 1s
+      retries: 10
+  volunteer:
+    <<: *node
+    networks:
+      default:
+        ipv4_address: 172.30.99.3
+  client:
+    <<: *base
+    entrypoint: ["/bin-lab/tg-ws-proxy"]
+    command: ["--quiet", "--relay", "--pinned-upstream", "relay", "--pool-size", "0", "--check-listener", "--host", "127.0.0.1"]
+  dc:
+    <<: *base
+    volumes:
+      - ${RELAY_LAB_BIN}:/bin-lab:ro
+      - public:/public
+    networks:
+      default:
+        ipv4_address: 172.30.99.10
+    entrypoint: ["/bin-lab/examples/relay-lab", "dc"]
+  second:
+    <<: *node
+    networks:
+      default:
+        ipv4_address: 172.30.99.4
+  worker:
+    <<: *node
+    environment:
+      <<: *env
+      TG_RELAY_EGRESS: cfworker
+      TG_CF_WORKER_DOMAIN: worker.relay.test
+      TG_CF_IP: 172.30.99.10
+    networks:
+      default:
+        ipv4_address: 172.30.99.6
+  community:
+    <<: *node
+    environment:
+      <<: *env
+      TG_RELAY_EGRESS: default-domains
+    networks:
+      default:
+        ipv4_address: 172.30.99.7
+  exhausted:
+    <<: *node
+    environment:
+      <<: *env
+      TG_RELAY_DAILY_LIMIT: 1
+    networks:
+      default:
+        ipv4_address: 172.30.99.8
+  broken:
+    <<: *node
+    environment:
+      <<: *env
+      TG_RELAY_LAB_MOCK: "broken"
+    networks:
+      default:
+        ipv4_address: 172.30.99.5
+networks:
+  default:
+    internal: ${RELAY_INTERNAL:-true}
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+volumes:
+  public:

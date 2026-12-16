@@ -5,6 +5,7 @@ are not configured are skipped entirely.
 
 ```
 direct WS to the DC              ← default
+  ↓ volunteer network            ← --relay
   ↓ Cloudflare Worker            ← --cf-worker-domain
   ↓ Cloudflare proxy             ← --cf-domain / --default-domains
   ↓ upstream MTProto proxy       ← --mtproto-proxy
@@ -49,6 +50,7 @@ connections only:
 | Name | Tier |
 |---|---|
 | `ws` | direct WebSocket (needs a `--dc-ip` target for the DC) |
+| `relay` | [Volunteer network](RelayNetwork.md) with `--relay` and a trusted profile |
 | `cfworker` | Cloudflare Worker tunnel (`--cf-worker-domain`) |
 | `cfproxy` | Cloudflare proxy (`--cf-domain` / `--default-domains`) |
 | `mtproto` | upstream MTProto proxy (`--mtproto-proxy`) |

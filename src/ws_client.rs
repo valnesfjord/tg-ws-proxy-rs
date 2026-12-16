@@ -353,6 +353,34 @@ pub async fn connect_ws_with_outbound_mode(
     .outcome
 }
 
+pub(crate) fn ws_request(
+    url: &str,
+    request_binary_subprotocol: bool,
+) -> Result<http::Request<()>, String> {
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    {
+        let h = request.headers_mut();
+
+        if request_binary_subprotocol {
+            h.insert("Sec-WebSocket-Protocol", HeaderValue::from_static("binary"));
+        }
+        h.insert(
+            "Origin",
+            HeaderValue::from_static("https://web.telegram.org"),
+        );
+        h.insert(
+            "User-Agent",
+            HeaderValue::from_static(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+                 AppleWebKit/537.36 (KHTML, like Gecko) \
+                 Chrome/131.0.0.0 Safari/537.36",
+            ),
+        );
+    }
+
+    Ok(request)
+}
+
 /// Connect to the DC endpoint and perform the WebSocket upgrade to
 /// `{ws|wss}://{domain}{path}`.
 ///
@@ -396,29 +424,10 @@ async fn connect_ws_with_path(
     // ── Build WebSocket request with Telegram-required headers ───────────
     let scheme = if disable_tls { "ws" } else { "wss" };
     let url = format!("{}://{}{}", scheme, domain, path);
-    let mut request = match url.into_client_request() {
+    let request = match ws_request(&url, request_binary_subprotocol) {
         Ok(r) => r,
         Err(e) => return WsConnectResult::Failed(format!("bad URL: {}", e)).into(),
     };
-    {
-        let h = request.headers_mut();
-
-        if request_binary_subprotocol {
-            h.insert("Sec-WebSocket-Protocol", HeaderValue::from_static("binary"));
-        }
-        h.insert(
-            "Origin",
-            HeaderValue::from_static("https://web.telegram.org"),
-        );
-        h.insert(
-            "User-Agent",
-            HeaderValue::from_static(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
-                 AppleWebKit/537.36 (KHTML, like Gecko) \
-                 Chrome/131.0.0.0 Safari/537.36",
-            ),
-        );
-    }
 
     // ── TLS handshake + WebSocket upgrade ─────────────────────────────────
     let upgrade = async {
@@ -630,7 +639,7 @@ const WS_MAX_FRAME: usize = 4 * 1024 * 1024;
 /// the default 128 KiB batching target only increases the retained footprint.
 const WS_WRITE_BUFFER: usize = 16 * 1024;
 
-fn ws_config() -> WebSocketConfig {
+pub(crate) fn ws_config() -> WebSocketConfig {
     WebSocketConfig {
         write_buffer_size: WS_WRITE_BUFFER,
         max_frame_size: Some(WS_MAX_FRAME),
@@ -1379,6 +1388,15 @@ pub(crate) fn verifying_rustls_config() -> Arc<rustls::ClientConfig> {
         .get_or_init(|| {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[cfg(all(feature = "relay-lab", debug_assertions))]
+            if std::env::var("TG_RELAY_LAB_MOCK").as_deref() == Ok("1") {
+                root_store = rustls::RootCertStore::empty();
+                root_store
+                    .add(rustls::pki_types::CertificateDer::from(
+                        std::fs::read("/public/dc.der").expect("missing fixture certificate"),
+                    ))
+                    .expect("fixture root");
+            }
 
             let mut config = rustls::ClientConfig::builder()
                 .with_root_certificates(root_store)

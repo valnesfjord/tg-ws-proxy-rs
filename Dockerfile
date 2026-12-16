@@ -13,12 +13,14 @@ ARG TARGETPLATFORM
 # `default-members` keeps it out of every build in this image.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo/config.toml .cargo/config.toml
+COPY crates/relay-coordinator/Cargo.toml ./crates/relay-coordinator/Cargo.toml
 COPY crates/android-jni/Cargo.toml ./crates/android-jni/Cargo.toml
 
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=target-${TARGETPLATFORM},target=/app/target \
-    mkdir -p src crates/android-jni/src && \
+    mkdir -p src crates/android-jni/src crates/relay-coordinator/src && \
+    printf 'fn main() {}\n' > crates/relay-coordinator/src/main.rs && \
     printf 'fn main() {}\n' > src/main.rs && \
     printf '// lib\n' > src/lib.rs && \
     printf '// lib\n' > crates/android-jni/src/lib.rs && \

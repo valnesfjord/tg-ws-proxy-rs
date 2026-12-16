@@ -131,10 +131,10 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked
+        run: cargo clippy --all-targets --locked -p tg-ws-proxy-rs -p tg-ws-relay-coordinator
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked -p tg-ws-proxy-rs -p tg-ws-relay-coordinator
 
       - name: Release build
         run: cargo build --release --locked
