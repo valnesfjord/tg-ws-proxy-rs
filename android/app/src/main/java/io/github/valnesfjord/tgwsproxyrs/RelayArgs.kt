@@ -9,14 +9,29 @@ internal class RelayArgs(private val args: String) {
     var enabled = false
         private set
     val editable: Boolean
+    val blockedByPin: Boolean
 
     init {
         var quote: Char? = null
         var escaped = false
         var start = 0
+        var expectTiers = false
+        var normalPinned = false
+        var relayPinned = false
         val token = StringBuilder()
         fun finish(end: Int) {
-            when (token.toString()) {
+            val arg = token.toString()
+            if (arg.isNotEmpty()) {
+                if (expectTiers && "relay" in arg.split(',')) relayPinned = true
+                expectTiers = false
+            }
+            val option = arg.substringBefore('=')
+            if (option == "--pinned-upstream" || option == "--pinned-media-upstream") {
+                if (option == "--pinned-upstream") normalPinned = true
+                expectTiers = '=' !in arg
+                if (!expectTiers && "relay" in arg.substringAfter('=').split(',')) relayPinned = true
+            }
+            when (arg) {
                 "--relay" -> {
                     enabled = true
                     flags.add(start until end)
@@ -40,8 +55,12 @@ internal class RelayArgs(private val args: String) {
                 else -> token.append(c)
             }
         }
-        editable = quote == null && !escaped
-        if (editable) finish(args.length)
+        val complete = quote == null && !escaped
+        if (complete) finish(args.length)
+        // Media inherits the normal pin unless it has its own list. Never
+        // silently broaden the user's route policy by removing a pin.
+        blockedByPin = if (enabled) relayPinned else normalPinned && !relayPinned
+        editable = complete && !blockedByPin
     }
 
     fun withEnabled(value: Boolean): String {

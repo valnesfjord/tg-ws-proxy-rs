@@ -9,6 +9,8 @@
     <string name="start">Start</string>
     <string name="relay_label">Use volunteer network</string>
     <string name="relay_privacy">The coordinator and relay see your IP. This experiment requires a trusted --relay-bootstrap profile.</string>
+    <string name="relay_unpin">Remove relay from the pinned routes in the arguments before switching it off.</string>
+    <string name="relay_excluded">Your pinned routes exclude relay. Edit the arguments to allow it.</string>
     <string name="start_on_boot">Start after reboot</string>
     <string name="stop">Stop</string>
     <string name="status_running">Running</string>

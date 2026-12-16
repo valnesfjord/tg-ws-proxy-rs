@@ -152,6 +152,12 @@ fun ProxyScreen(viewModel: ProxyViewModel) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (relay.blockedByPin) {
+                        Text(
+                            stringResource(if (relay.enabled) R.string.relay_unpin else R.string.relay_excluded),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
                 Switch(
                     checked = relay.enabled,

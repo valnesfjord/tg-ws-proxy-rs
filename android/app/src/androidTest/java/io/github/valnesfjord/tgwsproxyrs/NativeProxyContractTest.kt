@@ -36,6 +36,22 @@ class NativeProxyContractTest {
     }
 
     @Test
+    fun relaySwitchRespectsPinnedRoutes() {
+        for (pin in listOf("--pinned-upstream   relay", "--pinned-media-upstream='relay,cfproxy'")) {
+            assertTrue(RelayArgs(pin).editable)
+            val args = "--relay $pin"
+            val parsed = RelayArgs(args)
+            assertTrue(parsed.blockedByPin)
+            assertFalse(parsed.editable)
+            assertEquals(args, parsed.withEnabled(false))
+        }
+        assertTrue(RelayArgs("--pinned-upstream ws,tcp").blockedByPin)
+        assertTrue(RelayArgs("--pinned-media-upstream tcp").editable)
+        assertTrue(RelayArgs("--pinned-upstream=ws --pinned-media-upstream relay").editable)
+        assertTrue(RelayArgs("--relay --relay-bootstrap 'file --pinned-upstream relay'").editable)
+    }
+
+    @Test
     fun relaySwitchPreservesOtherArguments() {
         val args = ProxyService.DEFAULT_ARGS + " --relay-transport tls --relay-bootstrap 'a --relay file'"
         assertFalse(RelayArgs(args).enabled)
