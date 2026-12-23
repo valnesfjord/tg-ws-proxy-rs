@@ -295,6 +295,7 @@ tg-ws-proxy [OPTIONS]
 | `--transparent-port <PORT>` | unset | Keep MTProto on `--port` and intercept LAN traffic on this separate port (`TG_TRANSPARENT_PORT`). |
 | `--transparent-interface <IFACE>` | `br-lan` | Incoming LAN interface for `--transparent`. Repeat the flag or separate interface names with commas (`TG_TRANSPARENT_INTERFACE`). |
 | `--transparent-mark <MARK>` | `0x01000000` | Firewall mark for transparent interception. Use one unused bit in decimal or hexadecimal (`TG_TRANSPARENT_MARK`). |
+| `--transparent-allow-mark <MARK>` | unset | Also intercept Telegram packets with these exact incoming marks. Repeat or separate with commas (`TG_TRANSPARENT_ALLOW_MARK`). See [mwan3 setup](docs/OpenWrtPackage.md#wan-selection-with-mwan3). |
 | `--socks-enabled` | off | Also listen for Telegram over SOCKS5, no authentication (see [docs/Forkop.md](docs/Forkop.md)) |
 | `--socks-host <IP>` / `--socks-port <PORT>` | `127.0.0.1` / `1080` | SOCKS5 listen address |
 | `--socks-dc <DC:IP>` | built-in map | Extra destination mappings for SOCKS5 and transparent mode. Signed (`-2` = DC2 media), comma-separated/repeatable. |

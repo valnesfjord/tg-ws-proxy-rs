@@ -43,6 +43,28 @@ fn transparent_mark_accepts_only_one_firewall_bit() {
 }
 
 #[test]
+fn transparent_allow_mark_accepts_only_exact_packet_marks() {
+    let default = Config::try_parse_from(["proxy", "--transparent"]).unwrap();
+    assert!(default.transparent_allow_mark.is_empty());
+    let config = Config::try_parse_from([
+        "proxy",
+        "--transparent",
+        "--transparent-allow-mark",
+        "0x100,512",
+        "--transparent-allow-mark",
+        "0x40000100",
+    ])
+    .unwrap();
+    assert_eq!(config.transparent_allow_mark, [0x100, 0x200, 0x40000100]);
+    for input in ["0x100/0x3f00", "*", "4294967296", "0x100,invalid"] {
+        assert!(
+            Config::try_parse_from(["proxy", "--transparent-allow-mark", input]).is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn both_ipv6_wildcard_spellings_advertise_a_concrete_address() {
     let advertised = |host: &str| {
         Config::try_parse_from(["proxy", "--host", host])

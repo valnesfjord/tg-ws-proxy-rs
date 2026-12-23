@@ -50,6 +50,15 @@ pub(crate) fn validate(config: &Config) -> Result<(), String> {
     if !mark.is_power_of_two() {
         return Err("--transparent-mark requires exactly one bit set".into());
     }
+    if config
+        .transparent_allow_mark
+        .iter()
+        .any(|value| value & mark != 0)
+    {
+        return Err(format!(
+            "--transparent-allow-mark must leave the transparent bit {mark:#010x} clear"
+        ));
+    }
     if config.outbound_mark == Some(mark) {
         return Err(format!(
             "--outbound-mark equals the transparent mark {mark:#010x}"
@@ -173,6 +182,7 @@ impl Firewall {
         let rules = ruleset(
             config.interception_port().expect("interception enabled"),
             mark,
+            &config.transparent_allow_mark,
             &interfaces,
             &destinations,
             v6,
@@ -297,6 +307,7 @@ fn telegram_destinations(config: &Config) -> Vec<(IpAddr, u8)> {
 fn ruleset(
     port: u16,
     mark: u32,
+    allowed_marks: &[u32],
     interfaces: &BTreeSet<&str>,
     destinations: &[(IpAddr, u8)],
     ipv6: bool,
@@ -322,11 +333,25 @@ fn ruleset(
     }
     writeln!(table, "add chain inet {NFT_TABLE} prerouting {{ type filter hook prerouting priority -90; policy accept; }}").unwrap();
     let rule = format!("add rule inet {NFT_TABLE} prerouting");
+    // A WAN selector such as mwan3 can mark every LAN packet before this hook.
+    // Match whole packet marks so an extra policy bit still bypasses interception.
+    let mut allowed = BTreeSet::from([0]);
+    allowed.extend(allowed_marks);
+    let mark_guard = if allowed.len() == 1 {
+        "meta mark != 0 return".to_owned()
+    } else {
+        let values = allowed
+            .iter()
+            .map(|m| format!("{m:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("meta mark != {{ {values} }} return")
+    };
     for expression in [
         "iifname != @lan return",
         "meta l4proto != tcp return",
         "tcp dport { 53, 853 } return",
-        "meta mark != 0 return",
+        &mark_guard,
         "ct status dnat return",
         "fib daddr type local return",
     ] {
