@@ -10,4 +10,4 @@ mod connector;
 #[cfg(test)]
 mod tests;
 
-pub use connector::{OutboundConnector, OutboundError};
+pub use connector::{IpPreference, OutboundConnector, OutboundError};

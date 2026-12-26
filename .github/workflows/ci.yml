@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - master
+      - audit-v2.9.1
     tags:
       - v[0-9]+.*
   pull_request:
@@ -57,7 +58,7 @@ jobs:
   release-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
@@ -114,21 +115,22 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
+      - name: Install pinned Rust toolchain
         shell: bash
         run: |
+          set -euo pipefail
           toolchain="$(sed -n -E 's/^channel = "(.+)"/\1/p' rust-toolchain.toml)"
           test -n "$toolchain"
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy
+          rustup default "$toolchain"
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          components: clippy
-          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+      - name: Install pinned cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit locked dependencies
+        run: cargo audit --file Cargo.lock
 
       - name: Clippy
         run: cargo clippy --all-targets --locked
@@ -142,7 +144,7 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # Four invariants that no artifact in this workflow can show is broken.
       # Each is a single token, each was a deliberate decision, and dropping any
@@ -173,7 +175,7 @@ jobs:
         run: python3 .github/scripts/check-android-invariants.py
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520 # v5.4.0
         with:
           distribution: temurin
           java-version: "17"
@@ -184,7 +186,7 @@ jobs:
       # sets Gradle up the same way, and the point of this job is that what it
       # builds is what the release builds. Bump both together or neither.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
 
       # The runner images ship a single NDK and bump it without notice, which
       # silently changes the toolchain used to cross-compile the native library.
@@ -199,21 +201,17 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
 
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
+      - name: Install pinned Rust toolchain
         shell: bash
         run: |
+          set -euo pipefail
           toolchain="$(sed -n -E 's/^channel = "(.+)"/\1/p' rust-toolchain.toml)"
           test -n "$toolchain"
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: android
           workspaces: . -> target
@@ -394,7 +392,7 @@ jobs:
       # The globs need no change for the splits: they already take every APK in
       # each directory, which is now four instead of one.
       - name: Upload APKs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apks
           if-no-files-found: error
@@ -434,16 +432,16 @@ jobs:
       # ABI set between the build and the run.
       TG_ANDROID_ABIS: x86_64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520 # v5.4.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
 
       # Same pin, and the same reasoning, as the `android` job above: the
       # version lives only in android/gradle/libs.versions.toml.
@@ -455,23 +453,19 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
 
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
+      - name: Install pinned Rust toolchain
         shell: bash
         run: |
+          set -euo pipefail
           toolchain="$(sed -n -E 's/^channel = "(.+)"/\1/p' rust-toolchain.toml)"
           test -n "$toolchain"
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
 
       # A separate cache key from the `android` job: this one only ever builds
       # the x86_64 target, so sharing would make each job evict the other's.
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: android-emulator
           workspaces: . -> target
@@ -536,7 +530,7 @@ jobs:
       # file also puts `set -euo pipefail` around both commands rather than
       # leaving a failed suite's visibility to the action's execution model.
       - name: Run instrumentation tests
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: ${{ matrix.api-level }}
           target: ${{ matrix.target }}
@@ -600,7 +594,7 @@ jobs:
       # them while the emulator is still alive.
       - name: Upload the connected test report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-test-report-api${{ matrix.api-level }}
           if-no-files-found: warn
@@ -608,7 +602,7 @@ jobs:
 
       - name: Upload the device logs
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-device-logs-api${{ matrix.api-level }}
           if-no-files-found: warn
@@ -618,7 +612,7 @@ jobs:
     # Keep the OpenWrt 24.10 IPK SDK on the Ubuntu 24.04 host toolchain.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install shell tooling
         run: |

@@ -1,6 +1,33 @@
 use clap::Parser;
 use tg_ws_proxy_rs::config::{Config, UpstreamTier};
 
+
+#[test]
+fn ip_family_options_default_to_ipv4_first_with_ipv6_allowed() {
+    let cfg = Config::try_parse_from(["tg-ws-proxy"]).unwrap();
+    assert_eq!(cfg.ip_preference, tg_ws_proxy_rs::outbound::IpPreference::Ipv4);
+    assert!(cfg.ipv6_enabled);
+}
+
+#[test]
+fn ip_family_options_accept_ipv6_preference_and_strict_ipv6_disable() {
+    let cfg = Config::try_parse_from([
+        "tg-ws-proxy",
+        "--ip-preference",
+        "ipv6",
+        "--ipv6-enabled",
+        "false",
+    ])
+    .unwrap();
+    assert_eq!(cfg.ip_preference, tg_ws_proxy_rs::outbound::IpPreference::Ipv6);
+    assert!(!cfg.ipv6_enabled);
+}
+
+#[test]
+fn ip_preference_rejects_unknown_values() {
+    assert!(Config::try_parse_from(["tg-ws-proxy", "--ip-preference", "dual"]).is_err());
+}
+
 #[test]
 fn transparent_is_opt_in_and_accepts_multiple_lan_interfaces() {
     let base = Config::try_parse_from(["tg-ws-proxy"]).unwrap();

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use clap::{Parser, ValueEnum};
 
 use crate::crypto;
-use crate::outbound::OutboundConnector;
+use crate::outbound::{IpPreference, OutboundConnector};
 
 // ─── Telegram DC default IPs ─────────────────────────────────────────────────
 // These are the "fallback" addresses used when a DC is not listed in
@@ -275,8 +275,9 @@ pub struct Config {
     )]
     pub faketls_replay_cache_size: usize,
 
-    /// Target IP for a DC, e.g. `--dc-ip 2:149.154.167.220`.
-    /// Repeating a DC selects its last target with an available local route.
+    /// Target IP for a DC, e.g. `--dc-ip 2:149.154.167.220` or
+    /// `--dc-ip 2:2001:db8::1` for IPv6. Repeating a DC allows a preferred
+    /// family and an alternate target to be configured together.
     /// Default: DC 2 and DC 4 → 149.154.167.220
     #[arg(long = "dc-ip", value_name = "DC:IP", value_parser = parse_dc_ip)]
     pub dc_ip: Vec<(u32, String)>,
@@ -715,19 +716,11 @@ pub struct Config {
     #[arg(long = "print-links", env = "TG_PRINT_LINKS")]
     pub print_links: bool,
 
-    /// Use the default Cloudflare-proxy domain list from the upstream repository.
+    /// Use the fixed Cloudflare-proxy domain list embedded in this binary.
     ///
-    /// When set, the proxy fetches an obfuscated list of working CF proxy
-    /// domains from GitHub at startup, deobfuscates them, and uses them as
-    /// `--cf-domain` entries.  This lets users get started without having to
-    /// configure their own Cloudflare DNS zone.
-    ///
-    /// The fetched domains are appended after any domains supplied with
-    /// `--cf-domain`.  If the fetch fails the proxy serves from a small
-    /// built-in list and re-fetches in the background for about an hour.
-    ///
-    /// Source:
-    ///   https://github.com/Flowseal/tg-ws-proxy/blob/main/.github/cfproxy-domains.txt
+    /// No remote list is downloaded or refreshed. The bundled domains are
+    /// appended after any explicit `--cf-domain` entries and change only when
+    /// the operator installs a newly reviewed binary.
     #[arg(long = "default-domains", env = "TG_DEFAULT_DOMAINS")]
     pub default_domains: bool,
 
@@ -753,6 +746,18 @@ pub struct Config {
     /// Standard `NO_PROXY` / `no_proxy` variables are honored when omitted.
     #[arg(long = "no-proxy", value_name = "LIST", env = "TG_NO_PROXY")]
     pub no_proxy: Option<String>,
+
+    /// Address family to try first when DNS returns both IPv4 and IPv6 records.
+    /// The other family remains a fallback when IPv6 is enabled. A SOCKS5H
+    /// proxy with remote DNS enabled chooses the target address family itself.
+    #[arg(long = "ip-preference", value_enum, default_value = "ipv4", env = "TG_IP_PREFERENCE")]
+    pub ip_preference: IpPreference,
+
+    /// Allow IPv6 outbound connections. Set to false to reject IPv6 targets,
+    /// including explicit DC / edge addresses. For HTTP CONNECT and SOCKS5H,
+    /// the target is resolved locally and sent as an IPv4 literal in this mode.
+    #[arg(long = "ipv6-enabled", default_value_t = true, action = clap::ArgAction::Set, env = "TG_IPV6_ENABLED")]
+    pub ipv6_enabled: bool,
 
     /// Linux firewall mark for outbound TCP sockets, in decimal or 0x-prefixed hex.
     #[arg(long = "outbound-mark", value_name = "MARK", env = "TG_OUTBOUND_MARK", value_parser = parse_firewall_mark)]
@@ -932,9 +937,8 @@ impl Config {
             if !self.cf_worker_domains.is_empty() {
                 legacy.push(UpstreamTier::Cfworker);
             }
-            // --default-domains can still supply the list after its fetch, so
-            // the proxy tier is kept on that promise alone and skipped at
-            // runtime if the fetch comes back empty.
+            // --default-domains supplies a fixed embedded list, loaded during server
+            // startup, so the proxy tier is kept on that promise alone.
             if !self.cf_domains.is_empty() || self.default_domains {
                 legacy.push(UpstreamTier::Cfproxy);
             }
@@ -1067,8 +1071,8 @@ impl Config {
     /// better to fail while the operator is still watching.  `ws` is exempt:
     /// whether it is usable depends on the per-DC `--dc-ip` target, checked
     /// per connection with a log line instead.  `cfproxy` is checked against
-    /// the domain list *after* `--default-domains` has been fetched, so this
-    /// belongs in the server startup path, not at parse time.
+    /// the domain list after the embedded `--default-domains` entries have
+    /// been loaded, so this belongs in the server startup path, not parse time.
     pub fn validate_pinned_upstreams(&self) -> Result<(), String> {
         for (flag, tiers) in [
             ("--pinned-upstream", &self.pinned_upstreams),
@@ -1154,6 +1158,7 @@ impl Config {
             self.no_proxy.as_deref(),
             !self.no_outbound_proxy,
         )?
+        .with_ip_settings(self.ip_preference, self.ipv6_enabled)
         .with_firewall_mark(self.outbound_mark)
     }
 

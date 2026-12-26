@@ -76,6 +76,35 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit { putString(ProxyService.PREF_ARGS, value) }
     }
 
+    fun updateIpPreference(preference: String) {
+        require(preference == "ipv4" || preference == "ipv6")
+        updateArgs(replaceCliOption(_args.value, "--ip-preference", preference))
+    }
+
+    fun updateIpv6Enabled(enabled: Boolean) {
+        updateArgs(replaceCliOption(_args.value, "--ipv6-enabled", enabled.toString()))
+    }
+
+    fun ipPreferenceFromArgs(arguments: String): String =
+        readCliOption(arguments, "--ip-preference")
+            ?.takeIf { it == "ipv4" || it == "ipv6" } ?: "ipv4"
+
+    fun ipv6EnabledFromArgs(arguments: String): Boolean =
+        readCliOption(arguments, "--ipv6-enabled")?.toBooleanStrictOrNull() ?: true
+
+    private fun replaceCliOption(arguments: String, option: String, value: String): String {
+        val pattern = Regex("""(?<!\S)${Regex.escape(option)}(?:\s+|=)[^\s]+""")
+        val remaining = arguments.replace(pattern, " ").trim()
+        return listOf(remaining, "$option $value")
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+    }
+
+    private fun readCliOption(arguments: String, option: String): String? {
+        val pattern = Regex("""(?<!\S)${Regex.escape(option)}(?:\s+|=)([^\s]+)""")
+        return pattern.find(arguments)?.groupValues?.getOrNull(1)
+    }
+
     fun updateStartOnBoot(enabled: Boolean) {
         prefs.edit { putBoolean(ProxyService.PREF_START_ON_BOOT, enabled) }
         _startOnBoot.value = enabled
@@ -120,7 +149,7 @@ class ProxyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openRepo() {
-        val uri = "https://github.com/valnesfjord/tg-ws-proxy-rs".toUri()
+        val uri = "https://github.com/Dmitry-akva/tg-ws-proxy-rs".toUri()
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }

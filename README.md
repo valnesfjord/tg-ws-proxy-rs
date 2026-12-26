@@ -47,14 +47,20 @@ On Windows 7 and 8, take `tg-ws-proxy-x86_64-win7-windows-msvc.zip` (or the
 `i686` one for 32-bit Windows). The regular `x86_64-pc-windows-gnu` build needs
 Windows 10 or newer.
 
-The Android app ships on the same page. Take
+The Android app ships on the same page. This fork uses its own application ID
+(`io.github.dmitryakva.tgwsproxyrs`) and its own signing key; it installs as a
+separate app from the upstream package. Take
 `tg-ws-proxy-rs-android-<version>-universal.apk` unless you know your phone's
-ABI — the per-ABI `arm64-v8a`, `armeabi-v7a` and `x86_64` builds are about a
-third of the size. Android 8.0 is the minimum.
+ABI — the per-ABI `arm64-v8a`, `armeabi-v7a` and `x86_64` builds are smaller.
+Android 8.0 is the minimum.
 
 ### Docker
 
-Published to Docker Hub as
+The image below is published by the original upstream maintainer, not by this
+fork, and does not contain this fork's security and IP-family changes. This
+fork currently builds native Linux, OpenWrt, Android and Windows artifacts; it
+does not publish a Docker image:
+
 [`valnesfjord/tg-ws-proxy-rs`](https://hub.docker.com/r/valnesfjord/tg-ws-proxy-rs)
 (`linux/amd64` + `linux/arm64`):
 
@@ -79,7 +85,7 @@ The binary lands in `target/release/tg-ws-proxy`. Cross-compiling for OpenWrt
 
 A Jetpack Compose app in `android/` runs the same core as a library: paste the
 CLI flags, start/stop, open the `tg://proxy` link. Install the APK from the
-[Releases](../../releases) page or [F-Droid](https://f-droid.org/packages/io.github.valnesfjord.tgwsproxyrs), or build it from source — see
+[Releases](../../releases) page, or build it from source — see
 [docs/Android.md](docs/Android.md).
 
 ### OpenWrt
@@ -149,33 +155,35 @@ package. Only the architecture-independent LuCI/service integration is packaged:
 installed path carries the `-rs` suffix, so a router can keep an upstream
 `tg-ws-proxy` package installed alongside this port.
 
-### Quick install (one-liner)
+### Download, inspect and install
 
 Run over SSH **on the router**:
 
+Download the installer to a file, inspect it, and only then run it:
+
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | sh
+wget -O /tmp/tg-ws-proxy-install.sh https://raw.githubusercontent.com/Dmitry-akva/tg-ws-proxy-rs/main/install.sh
+vi /tmp/tg-ws-proxy-install.sh
+sh /tmp/tg-ws-proxy-install.sh
 ```
 
 The installer detects APK/opkg and `DISTRIB_ARCH`, downloads the matching raw
-musl archive and LuCI package, verifies both against immutable SHA-256 digests
-from the GitHub release API, migrates a known manual configuration and starts
-the procd service. Re-run it to upgrade.
+musl archive and LuCI package, verifies both against SHA-256 digests from the
+GitHub release API, migrates a known manual configuration and starts the procd
+service. Re-run the inspected local script to upgrade.
 
 To trade higher runtime memory use for a smaller file on flash, explicitly
 select the existing UPX release asset:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | \
-  sh -s -- --upx
+sh /tmp/tg-ws-proxy-install.sh --upx
 ```
 
 If GitHub release downloads require a mirror, put the variable on `sh` (not on
 `wget`):
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | \
-  GH_MIRROR=https://your.mirror sh
+GH_MIRROR=https://your.mirror sh /tmp/tg-ws-proxy-install.sh
 ```
 
 The mirror may provide the payload, but the expected digest always comes from
@@ -187,8 +195,7 @@ Beta tags (`vX.Y.Z-beta.N`) are normal GitHub prereleases. Stable is the default
 beta installation is explicit and can be combined with `--upx`:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | \
-  sh -s -- --channel beta
+sh /tmp/tg-ws-proxy-install.sh --channel beta
 ```
 
 Publishing a beta does not change the stable `releases/latest` channel.
@@ -222,7 +229,7 @@ take the same static musl release binary as OpenWrt, without the LuCI package:
 there is no LuCI, no UCI and no procd on Entware, so the integration is one
 Entware init script and one config file. The installer tells the platforms apart
 by their own markers — `/etc/openwrt_release` on OpenWrt, `/opt/etc/opkg.conf`
-elsewhere — so the one-liner below is the same one to run on either.
+elsewhere.
 
 ### Requirements
 
@@ -236,19 +243,21 @@ elsewhere — so the one-liner below is the same one to run on either.
   rather than by its name. ARMv5 (`armv5-3.2`) and the 32-bit x86 feed have no
   matching release binary and are refused rather than installed and crashed.
 
-### Quick install (one-liner)
+### Download, inspect and install
 
 Run over SSH **on the router**:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | sh
+curl -fL https://raw.githubusercontent.com/Dmitry-akva/tg-ws-proxy-rs/main/install.sh -o /tmp/tg-ws-proxy-install.sh
+vi /tmp/tg-ws-proxy-install.sh
+sh /tmp/tg-ws-proxy-install.sh
 ```
 
-`wget -qO- … | sh` is the one to use where BusyBox `wget` has TLS compiled in —
-without it the fetch answers `not an http or ftp url`. The installer itself
-tries either downloader for what it fetches.
+Use `wget -O /tmp/tg-ws-proxy-install.sh URL` instead where BusyBox `wget` has
+TLS compiled in. The installer itself tries either downloader for the release
+assets it fetches.
 
-Re-run it to upgrade. On a box that already runs the Go port (`tg-ws-proxy`) on
+Re-run the inspected local script to upgrade. On a box that already runs the Go port (`tg-ws-proxy`) on
 the same port, the installer stops it and clears its init script's executable
 bit, leaving that build's files and configuration where they are; a failed
 install puts the bit back.
@@ -305,12 +314,14 @@ tg-ws-proxy [OPTIONS]
 | `--pool-auto-renew` | off | Replace pooled connections as they expire, so the pool stays warm while idle (`TG_POOL_AUTO_RENEW`). Opens `--pool-size` new WebSockets per bucket about every `--pool-max-age` |
 | `--cf-domain <DOMAIN>` | — | Cloudflare-proxied domain(s) for alternative WS routing, comma-separated |
 | `--cf-worker-domain <DOMAIN>` | — | Cloudflare Worker domain(s) for TCP-tunnel fallback, comma-separated/repeatable |
-| `--default-domains` | off | Fetch the community CF proxy domain list from GitHub and refresh it hourly (no Cloudflare setup needed) |
+| `--default-domains` | off | Use the small Cloudflare domain list embedded in this audited binary. No runtime download or background refresh occurs. |
 | `--pinned-upstream <TIERS>` / `--pinned-media-upstream <TIERS>` | default ladder | Pin the upstream tier order (`ws,cfworker,cfproxy,mtproto,tcp`, try-order); the media flag overrides the base one for media connections, which otherwise inherit it (see [docs/Fallbacks.md](docs/Fallbacks.md#pinning-the-tier-order-per-traffic-class)) |
 | `--cf-balance` | off | Round-robin load balance across multiple `--cf-domain` and `--cf-worker-domain` values |
 | `--cf-disable-tls` | off | Use plaintext `ws://` on port 80 for CF proxy and Worker connections; direct Telegram WS remains TLS |
 | `--cf-http-fallback` | off | Retry a timed-out CF proxy WebSocket on port 80. Plain HTTP exposes the hostname and connection metadata. |
 | `--cf-ip <IP>` | DNS | Preferred Cloudflare edge IPv4/IPv6 addresses for CF proxy and Worker connections (comma-separated/repeatable); tries every address, never DNS-falls back |
+| `--ip-preference <ipv4\|ipv6>` | `ipv4` | Preferred family for local DNS results. Uses staggered Happy Eyeballs attempts so the other family can succeed without waiting for the first route to time out (`TG_IP_PREFERENCE`). When HTTP CONNECT/SOCKS5H resolves the destination remotely, the remote proxy chooses the target family. |
+| `--ipv6-enabled <true\|false>` | `true` | Strict IPv6 switch. `false` filters IPv6 candidates and explicit IPv6 targets, including Cloudflare edge IPs; HTTP CONNECT/SOCKS5H are forced to use a locally resolved IPv4 literal for the destination (`TG_IPV6_ENABLED`). |
 | `--ip-fail-cooldown <SECS>` | `3600` | How long to skip the direct WS path for a `--dc-ip` address whose TCP connect timed out, when a Cloudflare/upstream fallback is configured |
 | `--fronting-domain <DOMAIN>` | off | Always present this domain as the TLS SNI for direct WS connections (fronting), e.g. `sprinthost.ru`; needs `--dc-ip` |
 | `--max-connections <N>` | auto | Max concurrent client connections (auto-computed from `ulimit -n`) |
@@ -356,7 +367,7 @@ tg-ws-proxy
 # Custom port and extra DCs
 tg-ws-proxy --port 9050 --dc-ip 1:149.154.175.205 --dc-ip 2:149.154.167.220
 
-# Use default CF domains from GitHub — no Cloudflare setup required
+# Use the embedded default CF domains — no runtime download required
 tg-ws-proxy --default-domains
 
 # Default domains + CF-first pin (try CF first, fall back to direct WS)

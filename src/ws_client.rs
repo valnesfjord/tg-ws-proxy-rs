@@ -129,7 +129,26 @@ pub(crate) fn cf_ip_start(ips: &[IpAddr]) -> usize {
     if ips.len() <= 1 {
         return 0;
     }
-    CF_IP_ROTATION.fetch_add(1, AtomicOrdering::Relaxed) % ips.len()
+    let rotation = CF_IP_ROTATION.fetch_add(1, AtomicOrdering::Relaxed);
+    preferred_ip_start(ips, rotation)
+}
+
+/// Rotate only among addresses in the preferred family. `Runtime::with_cf_ips`
+/// stores the preferred family first, while `order_ip_addrs` may interleave
+/// addresses to support staggered connection attempts. Starting at a random
+/// index in that interleaved list could accidentally try the fallback family
+/// first and violate `--ip-preference`.
+fn preferred_ip_start(ips: &[IpAddr], rotation: usize) -> usize {
+    let Some(first) = ips.first() else {
+        return 0;
+    };
+    let preferred_family_is_v4 = first.is_ipv4();
+    let preferred: Vec<usize> = ips
+        .iter()
+        .enumerate()
+        .filter_map(|(index, ip)| (ip.is_ipv4() == preferred_family_is_v4).then_some(index))
+        .collect();
+    preferred[rotation % preferred.len()]
 }
 
 fn cf_ip_attempts<F>(

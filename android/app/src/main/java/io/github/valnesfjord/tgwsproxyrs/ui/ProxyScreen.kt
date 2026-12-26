@@ -61,6 +61,8 @@ fun TgWsTheme(content: @Composable () -> Unit) {
 @Composable
 fun ProxyScreen(viewModel: ProxyViewModel) {
     val args by viewModel.args.collectAsStateWithLifecycle()
+    val ipPreference = viewModel.ipPreferenceFromArgs(args)
+    val ipv6Enabled = viewModel.ipv6EnabledFromArgs(args)
     val running by viewModel.running.collectAsStateWithLifecycle()
     val startOnBoot by viewModel.startOnBoot.collectAsStateWithLifecycle()
     val tgLink by viewModel.tgLink.collectAsStateWithLifecycle()
@@ -117,6 +119,51 @@ fun ProxyScreen(viewModel: ProxyViewModel) {
                 maxLines = 8,
                 enabled = !running,
             )
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.ip_family_preference),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (ipPreference == "ipv4") {
+                    Button(onClick = { viewModel.updateIpPreference("ipv4") }, enabled = !running, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.ipv4_first))
+                    }
+                } else {
+                    OutlinedButton(onClick = { viewModel.updateIpPreference("ipv4") }, enabled = !running, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.ipv4_first))
+                    }
+                }
+                if (ipPreference == "ipv6") {
+                    Button(onClick = { viewModel.updateIpPreference("ipv6") }, enabled = !running && ipv6Enabled, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.ipv6_first))
+                    }
+                } else {
+                    OutlinedButton(onClick = { viewModel.updateIpPreference("ipv6") }, enabled = !running && ipv6Enabled, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.ipv6_first))
+                    }
+                }
+            }
+            Text(
+                stringResource(R.string.ip_family_preference_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.ipv6_enabled), modifier = Modifier.weight(1f))
+                Switch(
+                    checked = ipv6Enabled,
+                    onCheckedChange = viewModel::updateIpv6Enabled,
+                    enabled = !running,
+                )
+            }
 
             Spacer(Modifier.height(12.dp))
 

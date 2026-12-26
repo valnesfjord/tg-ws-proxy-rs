@@ -602,7 +602,7 @@ return view.extend({
 		o.retain = true;
 
 		o = s.taboption('routing', form.DynamicList, 'dc_ip', _('Telegram DC overrides'),
-			_('One entry per line in DC:IP form, for example 2:149.154.167.220.'));
+			_('One entry per line in DC:IP form; IPv4 and IPv6 are accepted, e.g. 2:149.154.167.220 or 2:2001:db8::1.'));
 		o.validate = validateDcIp;
 
 		o = s.taboption('routing', form.DynamicList, 'cf_domain', _('Cloudflare proxy domains'));
@@ -628,7 +628,16 @@ return view.extend({
 		o = addValue(s, 'routing', 'outbound_mark', _('Outbound firewall mark'),
 			_('Linux firewall mark for outbound TCP connections. Leave empty to disable.'), null, '0x100');
 		o.validate = validateFirewallMark;
-		o = addFlag(s, 'routing', 'default_domains', _('Use default Cloudflare domains'), null, '0');
+		o = s.taboption('routing', form.ListValue, 'ip_preference', _('Preferred IP family'),
+			_('Try this address family first when DNS returns both; the other family remains a fallback.'));
+		o.value('ipv4', _('IPv4 first'));
+		o.value('ipv6', _('IPv6 first'));
+		o.default = 'ipv4';
+		o.rmempty = false;
+		o = addFlag(s, 'routing', 'ipv6_enabled', _('Allow IPv6'),
+			_('Strict switch. When disabled, IPv6 is rejected, including explicit DC/edge addresses; HTTP CONNECT and SOCKS5H destinations are resolved locally to IPv4.'), '1');
+		o = addFlag(s, 'routing', 'default_domains', _('Use bundled Cloudflare domains'),
+			_('Use the domain list embedded in this binary. No remote list is downloaded.'), '0');
 		o = s.taboption('routing', form.ListValue, 'cf_transport', _('Cloudflare transport'),
 			_('Plain HTTP exposes the hostname and connection metadata. The timeout fallback applies only to Cloudflare proxy domains.'));
 		o.value('tls', _('TLS'));

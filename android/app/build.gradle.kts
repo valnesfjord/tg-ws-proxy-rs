@@ -8,7 +8,7 @@ android {
     namespace = "io.github.valnesfjord.tgwsproxyrs"
 
     defaultConfig {
-        applicationId = "io.github.valnesfjord.tgwsproxyrs"
+        applicationId = "io.github.dmitryakva.tgwsproxyrs"
     }
 
     dependenciesInfo {

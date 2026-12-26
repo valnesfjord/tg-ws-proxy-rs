@@ -2,10 +2,10 @@
 
 ## Docker
 
-Images are published to Docker Hub as
+The upstream project publishes
 [`valnesfjord/tg-ws-proxy-rs`](https://hub.docker.com/r/valnesfjord/tg-ws-proxy-rs)
-for `linux/amd64` and `linux/arm64`. Tags follow the releases: `latest`, plus
-`X.Y.Z` and `X.Y` per version.
+for `linux/amd64` and `linux/arm64`. This fork does not publish a Docker image;
+the upstream image does not contain this fork's changes or security fixes.
 
 ```bash
 docker run -d --name tg-ws-proxy -p 1443:1443 valnesfjord/tg-ws-proxy-rs
@@ -222,9 +222,17 @@ TG_FRONTING_DOMAIN=sprinthost.ru
 TG_OUTBOUND_PROXY=socks5h://user:pass@192.168.1.1:1080
 TG_NO_OUTBOUND_PROXY=false
 TG_NO_PROXY=localhost,127.0.0.1
+TG_IP_PREFERENCE=ipv4          # ipv4 (default) or ipv6 first
+TG_IPV6_ENABLED=true           # false = strictly prohibit IPv6 destinations
 TG_LOG_FILE=/var/log/tg-ws-proxy.log
 TG_MTPROTO_PROXY=proxy.example.com:443:ddabcdef1234567890abcdef1234567890
 ```
+
+`TG_IP_PREFERENCE` controls which family is started first for locally
+resolved destinations. `TG_IPV6_ENABLED=false` is a strict override: it filters
+IPv6 addresses and forces HTTP CONNECT/SOCKS5H destinations to be resolved
+locally to IPv4. When IPv6 is enabled, those proxy protocols may perform remote
+DNS themselves, so the remote proxy chooses the final destination family.
 
 When `TG_OUTBOUND_PROXY` is not set, the standard `HTTPS_PROXY`, `ALL_PROXY`,
 `HTTP_PROXY` and `NO_PROXY` variables are honored as well — see

@@ -116,7 +116,7 @@ pub fn connection_links(config: &Config) -> Result<Vec<String>, RunError> {
 
 /// Run the proxy until `shutdown` completes.
 ///
-/// Same path as the binary: fetch `--default-domains`, honour `--check`, bind,
+/// Same path as the binary: load bundled `--default-domains`, honour `--check`, bind,
 /// print the banner, warm the pool, then accept clients.  Completing `shutdown`
 /// breaks the accept loop and returns; in-flight connections are dropped with
 /// the Tokio runtime that called this.
@@ -172,54 +172,23 @@ pub async fn run_with_listen(
 
     tokio::pin!(shutdown);
 
-    // ── Default CF domain list (--default-domains) ────────────────────────
-    // Fetch the obfuscated domain list from GitHub, deobfuscate it, and
-    // append the resulting domains to any that were supplied with --cf-domain.
-    // Done once here so both --check mode and the normal server path share
-    // the same fetched list.  The fetch selects on `shutdown` so an embedder
-    // can cancel a slow fetch instead of blocking a stop for the full timeout.
-    // A failed fetch serves from the built-in list and, once serving, keeps
-    // retrying in the background — see `default_domains::refetch_delays`.
-    let mut refetch_onto = None;
-    if config.default_domains && config.interception_port().is_some() && !config.check {
-        // The router can boot before WAN or DNS is ready. Start serving with
-        // the embedded list and let the existing refresh task replace it.
-        refetch_onto = Some(config.cf_domains.clone());
-        config
-            .cf_domains
-            .extend(default_domains::fallback_domains());
-    } else if config.default_domains {
-        info!("Fetching default CF proxy domain list from GitHub…");
-        let fetched = tokio::select! {
-            _ = &mut shutdown => {
-                info!("proxy stopped");
-                return Ok(());
-            }
-            fetched = default_domains::try_fetch_default_domains(runtime.outbound()) => fetched,
-        };
-        match fetched {
-            Ok(fetched) => {
-                info!("  Got {} default CF domain(s)", fetched.len());
-                config.cf_domains.extend(fetched);
-            }
-            Err(e) => {
-                let builtin = default_domains::fallback_domains();
-                warn!(
-                    "Failed to fetch default CF domain list ({}); using the {} built-in \
-                     domain(s) until a background re-fetch succeeds",
-                    e,
-                    builtin.len()
-                );
-                refetch_onto = Some(config.cf_domains.clone());
-                config.cf_domains.extend(builtin);
-            }
-        }
+    // ── Bundled CF domain list (--default-domains) ────────────────────────
+    // Never download or refresh routing domains from a remote repository.
+    // The local embedded list changes only when the operator installs a new
+    // audited binary. Explicit --cf-domain entries remain ahead of these.
+    if config.default_domains {
+        let bundled = default_domains::fallback_domains();
+        info!(
+            "Using {} bundled default CF proxy domain(s); remote list downloads are disabled",
+            bundled.len()
+        );
+        config.cf_domains.extend(bundled);
     }
 
     // ── Pinned upstream sanity ───────────────────────────────────────────
-    // After the domain fetch (so a cfproxy pin plus --default-domains is
-    // judged on the fetched list) and before anything binds: a class pinned
-    // to an unconfigured tier would drop every connection at runtime.
+    // After the local list has been loaded (so a cfproxy pin plus
+    // --default-domains is validated against that fixed list) and before binding.
+    // A class pinned to an unconfigured tier would drop every connection at runtime.
     config
         .validate_pinned_upstreams()
         .map_err(RunError::InvalidPin)?;
@@ -551,30 +520,20 @@ pub async fn run_with_listen(
     // Shared for the rest of the process: every connection reads the same
     // settings, so they are behind one `Arc` instead of a per-connection clone.
     let config = Arc::new(config);
-    // Connections take their settings from here, so a re-fetched domain list
-    // reaches every connection accepted after it lands.
-    let (config_tx, config_rx) = watch::channel(Arc::clone(&config));
+    // The sender remains alive for the lifetime of the monitor. The local
+    // domain list is immutable for this process; there is no remote refresh.
+    let (config_tx, _config_rx) = watch::channel(Arc::clone(&config));
     #[cfg(target_os = "linux")]
     let transparent = transparent.map(|(firewall, pick)| {
         let monitor = tokio::spawn(crate::transparent::monitor(
-            config_rx.clone(),
+            _config_rx.clone(),
             Arc::clone(&runtime),
             pick,
             firewall.status_path(),
         ));
         (firewall, AbortOnDrop(monitor))
     });
-    let _refetch = match refetch_onto {
-        Some(own_domains) if !config.check => Some(AbortOnDrop(tokio::spawn(refetch_domains(
-            config_tx,
-            own_domains,
-            Arc::clone(&runtime),
-        )))),
-        _ => {
-            drop(config_tx);
-            None
-        }
-    };
+    let _config_tx = config_tx;
     {
         let pool_clone = pool.clone();
         let config_clone = Arc::clone(&config);
@@ -701,37 +660,4 @@ pub async fn run_with_listen(
 
     info!("proxy stopped");
     Ok(())
-}
-
-/// Re-fetch the `--default-domains` list after the startup fetch failed, and
-/// swap it in for the built-in one once it arrives.
-///
-/// `own_domains` is the `--cf-domain` list the fetched one is appended to,
-/// exactly as at startup.  The pool's spares were opened through the built-in
-/// domains and are left alone: they still work, and refill through whichever
-/// domain the next connection answers on.
-async fn refetch_domains(
-    config_tx: watch::Sender<Arc<Config>>,
-    own_domains: Vec<String>,
-    runtime: Arc<Runtime>,
-) {
-    let fetched = default_domains::refetch(default_domains::refetch_delays(), || {
-        default_domains::try_fetch_default_domains(runtime.outbound())
-    })
-    .await;
-    let Some(fetched) = fetched else {
-        warn!(
-            "Giving up on re-fetching the default CF domain list; the built-in list stays in use"
-        );
-        return;
-    };
-
-    info!(
-        "Re-fetched the default CF domain list: {} domain(s) now in use",
-        fetched.len()
-    );
-    let mut next = Config::clone(&config_tx.borrow());
-    next.cf_domains = own_domains;
-    next.cf_domains.extend(fetched);
-    config_tx.send_replace(Arc::new(next));
 }

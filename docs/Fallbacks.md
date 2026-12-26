@@ -127,12 +127,20 @@ to `/api`, falling back to WebSocket when HTTP/2 setup fails. Disable this with
 `--no-h2` / `TG_NO_H2=true`; `--cf-disable-tls` also keeps WebSocket. This does
 not change tier order. See [HTTP/2 media multiplexing](CfProxy.md#http2-media-multiplexing).
 
-With repeated `--dc-ip` flags for one DC, the last usable address wins.
-On an IPv4-only host, list an IPv4 address first and an IPv6 address last to
-prefer IPv6 wherever the host has a route. The proxy checks direct IPv6 routes
-using a local routing lookup and refreshes the result on demand after a
-minute. An outbound proxy can reach IPv6 on its own. Targets matched by
-`NO_PROXY` use the local routing lookup. A configured Linux outbound mark
+`--ip-preference ipv4` (the default) tries IPv4 first; `--ip-preference ipv6`
+tries IPv6 first when DNS returns both families. The outbound connector uses
+staggered Happy Eyeballs attempts, so an unavailable preferred route does not
+consume the entire connection timeout before the other family is attempted.
+`--ipv6-enabled false` is a separate strict switch: it removes IPv6 DNS results,
+Cloudflare edge addresses and explicit IPv6 DC targets from consideration.
+
+Numeric `--dc-ip` overrides do not perform DNS. To make both families available
+for a particular DC, add repeated overrides, one IPv4 and one IPv6. The chosen
+family follows `--ip-preference`; a direct IPv6 target also needs a local IPv6
+route. If an outbound proxy is used, it may provide its own route. HTTP CONNECT
+and SOCKS5H with remote DNS let the remote proxy choose the destination family
+while IPv6 is enabled. With strict IPv6 disabled, the destination is resolved
+locally and sent as an IPv4 literal instead. A configured Linux outbound mark
 leaves route selection to the marked TCP socket.
 
 A `--dc-ip` address whose TCP connect *times out* is stepped over for
@@ -306,31 +314,27 @@ and the remaining fallbacks.
 
 ## Default domains
 
-Don't want to configure your own Cloudflare DNS zone? Use `--default-domains`
-to automatically fetch a pre-configured, working list of CF proxy domains from
-the upstream repository:
+Use `--default-domains` to enable the small, fixed Cloudflare-proxy domain list
+embedded in this fork's executable. The list is reviewed as source code and
+changes only when the operator installs a newer binary. It is not downloaded
+from GitHub and is never refreshed in the background.
 
 ```bash
-# No Cloudflare account or DNS setup required
+# Enable the locally embedded list
 tg-ws-proxy --default-domains
 
-# Match the CF-first route and DC2/DC4 direct targets in the Go startup banner
-tg-ws-proxy --default-domains --dc-ip 2:149.154.167.220 --dc-ip 4:149.154.167.220 \
-            --pinned-upstream cfproxy,ws,tcp
-
-# Combine with your own domain (yours gets highest priority)
+# Combine it with your own domain (explicit domains are tried first)
 tg-ws-proxy --cf-domain yourdomain.com --default-domains
 
-# Test the fetched domains before starting the proxy
+# Test the embedded domains before starting the proxy
 tg-ws-proxy --default-domains --check
 ```
 
 The Rust CLI enables community domains with `--default-domains`. To diagnose a
 difference between clients, run the check above, then start with the same
 routing flags and `--verbose` and connect from Telegram. The startup banner
-shows which routes are configured. The session log shows which DC and tier
-the client actually reached. Remove the proxy secret and connection link before
-sharing logs.
+shows which routes are configured. Remove the proxy secret and connection link
+before sharing logs.
 
 Or via environment variable:
 
@@ -338,20 +342,54 @@ Or via environment variable:
 TG_DEFAULT_DOMAINS=true tg-ws-proxy
 ```
 
-At startup the proxy fetches an obfuscated domain list from
-[Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy/blob/main/.github/cfproxy-domains.txt),
-deobfuscates it, and appends the decoded domains after any explicit
-`--cf-domain` entries. If the fetch fails (network not yet available, GitHub
-unreachable) the proxy starts normally on a small built-in list, logs a
-warning, and keeps re-fetching in the background — after 15 s, then backing
-off to every 5 minutes, for about an hour. When a re-fetch succeeds the full
-list is used for every new connection, and the log says so. A router that
-boots before its uplink is up no longer stays on the built-in list until the
-next restart.
+The 20 embedded entries are the reviewed domain set that was previously
+loaded from the community list. No runtime code requests `cfproxy-domains.txt`,
+accesses the Flowseal GitHub repository, or downloads route configuration. A
+domain can be added or removed only by editing the reviewed source list and
+building a new binary.
 
-> **Note:** These are community-maintained domains; availability may change
-> over time. For maximum reliability, consider setting up your own Cloudflare
-> zone (see [CfProxy.md](CfProxy.md)).
+For long-term reliability and control, use your own Cloudflare zone instead
+(see [CfProxy.md](CfProxy.md)).
+
+> **Note:** These are community-maintained domains; availability and ownership
+> can change. They are not operated by Cloudflare merely because they are
+> fronted through Cloudflare infrastructure.
+
+## Outbound IP family
+
+`--ip-preference ipv4` (the default) starts with IPv4. Set
+`--ip-preference ipv6` to start with IPv6. When the local resolver returns
+addresses in both families, the connector uses a staggered Happy-Eyeballs
+strategy: it starts with the preferred family and gives the other family a
+chance shortly afterwards instead of waiting for a black-holed route to consume
+the entire connection timeout. The other family remains a fallback unless
+IPv6 is disabled. This ordering applies to DNS answers and configured
+Cloudflare edge IPs. The built-in direct Telegram WebSocket bootstrap targets
+are static IPv4 addresses; to enable IPv6 for a direct DC route, configure both
+addresses for that DC with repeated `--dc-ip` options (or multiple LuCI DC
+override entries). For example, use the actual IPv4 and IPv6 endpoints for the
+same DC rather than the documentation-only address below:
+
+```bash
+--dc-ip 2:149.154.167.220 --dc-ip 2:2001:db8::1
+```
+
+The preference selects the IPv6 entry first when a local IPv6 route exists;
+otherwise it selects the IPv4 entry. Replace `2001:db8::1` with the actual
+IPv6 address for the Telegram endpoint you intend to use.
+
+`--ipv6-enabled false` is the strict IPv6-off switch. It removes IPv6 DNS
+candidates, rejects explicit IPv6 destinations, filters configured Cloudflare
+edge IPs, and overrides remote DNS for HTTP CONNECT and SOCKS5H by resolving
+the destination locally and sending an IPv4 literal. Set it back to `true` to
+allow IPv6. These options are also available as `TG_IP_PREFERENCE` and
+`TG_IPV6_ENABLED` environment variables.
+
+When IPv6 is allowed, HTTP CONNECT and SOCKS5H proxies may resolve the final
+destination remotely. In those modes the remote proxy chooses the destination
+family, so `--ip-preference` controls the connection from this program to the
+proxy but cannot dictate the proxy's own DNS result. The strict IPv6-off switch
+still prevents IPv6 at the destination by forcing local IPv4 resolution.
 
 ## Domain fronting
 
@@ -476,7 +514,7 @@ tg-ws-proxy --outbound-proxy socks5h://user:pass@192.168.1.1:1080
 `socks5h://` sends the hostname to the SOCKS proxy and lets it resolve DNS
 remotely. The setting applies to direct Telegram WS, Cloudflare proxy,
 Cloudflare Worker, upstream MTProto proxies, direct TCP fallback, `--check`,
-and the `--default-domains` fetch.
+and the locally bundled `--default-domains` list.
 
 The same setting can be supplied through `TG_OUTBOUND_PROXY`. If it is not set,
 standard `HTTPS_PROXY`, `ALL_PROXY`, `HTTP_PROXY` variables are used in that

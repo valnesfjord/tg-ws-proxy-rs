@@ -17,6 +17,24 @@ empty until you remove it. That is the default and not a failed start: drop
 lines. The `tg://` link appears either way — it reaches the UI from the listen
 callback rather than by scraping the log, so `--quiet` never hides it.
 
+## IPv4 and IPv6
+
+The app exposes two independent settings above the Start button:
+
+- **Preferred address family** selects IPv4-first or IPv6-first when local DNS
+  returns both families. The connector uses staggered Happy Eyeballs attempts,
+  so the other family can succeed if the preferred route is unavailable.
+- **Allow IPv6 (strict)** is the hard IPv6 switch. Turn it off to filter IPv6
+  DNS results and reject explicit IPv6 destinations. For HTTP CONNECT and
+  SOCKS5H, strict IPv6-off overrides remote DNS and resolves the target locally
+  to an IPv4 address before sending the proxy request.
+
+When IPv6 remains enabled, HTTP CONNECT and SOCKS5H can resolve the final
+hostname at the remote proxy. In that case the remote proxy chooses the target
+family; the preference applies to this app's own connection to the proxy, not
+the proxy's internal DNS lookup. The controls are disabled while the proxy is
+running; stop and restart the service after changing them.
+
 ## Telegram X
 
 Tap **Copy proxy link** in the app. To add the proxy manually in Telegram X
@@ -239,9 +257,10 @@ without notice. The pin has one source of truth: the `ndk` entry in
 and the F-Droid recipe all read that value, so bumping the NDK means editing
 that one line.
 
-The Rust toolchain comes from `dtolnay/rust-toolchain`, and `Swatinem/rust-cache`
-keeps the Android cross-compile outputs across runs, under a separate key per
-job so the two ABI sets cannot evict each other.
+The Rust toolchain is installed directly with `rustup` using the version in
+`rust-toolchain.toml`. `Swatinem/rust-cache` keeps the Android cross-compile
+outputs across runs, under a separate key per job so the two ABI sets cannot
+evict each other.
 
 The `android` job in `.github/workflows/release.yml` attaches the whole APK set
 to every release, named `tg-ws-proxy-rs-android-<version>-<abi>.apk` — the
@@ -252,9 +271,10 @@ instead of publishing one without an APK.
 
 Signing is optional and off by default. With none of the secrets below set, the
 job still succeeds and uploads
-`tg-ws-proxy-rs-android-<version>-<abi>-unsigned.apk`, which Android will not
-install without `adb install` and a manual signature — that is the current state
-of this repository. To ship signed APKs, create four repository secrets:
+`tg-ws-proxy-rs-android-<version>-<abi>-unsigned.apk`, which Android cannot
+install until it is signed. `adb install` does not bypass Android's signature
+requirement. To publish installable APKs, create a keystore and configure the
+four repository secrets below:
 
 | Secret | Value |
 | --- | --- |

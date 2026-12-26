@@ -315,6 +315,8 @@ start_service() {
 	append_env outbound_proxy TG_OUTBOUND_PROXY
 	append_env no_proxy TG_NO_PROXY
 	append_env outbound_mark TG_OUTBOUND_MARK
+	append_env ip_preference TG_IP_PREFERENCE ipv4
+	append_bool_env ipv6_enabled TG_IPV6_ENABLED 1
 
 	append_bool_env danger_accept_invalid_certs TG_SKIP_TLS_VERIFY 0
 	case "$cf_transport" in

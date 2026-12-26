@@ -57,6 +57,27 @@ fn worker_quota_uses_bounded_retry_after_or_the_next_utc_day() {
 }
 
 #[test]
+fn cf_ip_rotation_keeps_the_preferred_family_first() {
+    let ipv4 = [
+        "192.0.2.1".parse().unwrap(),
+        "2001:db8::1".parse().unwrap(),
+        "192.0.2.2".parse().unwrap(),
+        "2001:db8::2".parse().unwrap(),
+    ];
+    let ipv6 = [
+        "2001:db8::1".parse().unwrap(),
+        "192.0.2.1".parse().unwrap(),
+        "2001:db8::2".parse().unwrap(),
+        "192.0.2.2".parse().unwrap(),
+    ];
+
+    for rotation in 0..8 {
+        assert!(ipv4[preferred_ip_start(&ipv4, rotation)].is_ipv4());
+        assert!(ipv6[preferred_ip_start(&ipv6, rotation)].is_ipv6());
+    }
+}
+
+#[test]
 fn cf_ip_attempts_skip_edges_in_cooldown() {
     let cooldowns = CooldownMap::new();
     let ips = ["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];

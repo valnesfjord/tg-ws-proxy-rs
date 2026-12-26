@@ -1,11 +1,21 @@
 use std::borrow::Cow;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use async_http_proxy::{http_connect_tokio, http_connect_tokio_with_basic_auth};
-use tokio::net::{TcpStream, lookup_host};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::net::{TcpSocket, TcpStream, lookup_host};
 use tokio_socks::TargetAddr;
 use tokio_socks::tcp::Socks5Stream;
+
+/// Address family to try first when DNS returns both IPv4 and IPv6 records.
+/// The other family remains a fallback unless IPv6 is explicitly disabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum IpPreference {
+    #[default]
+    Ipv4,
+    Ipv6,
+}
 
 use super::config::{OutboundConfig, ProxyConfig, ProxyKind};
 
@@ -49,12 +59,16 @@ impl std::error::Error for OutboundError {}
 pub struct OutboundConnector {
     config: OutboundConfig,
     mark: Option<u32>,
+    ip_preference: IpPreference,
+    ipv6_enabled: bool,
 }
 
 impl OutboundConnector {
     pub fn direct() -> Self {
         Self {
             mark: None,
+            ip_preference: IpPreference::Ipv4,
+            ipv6_enabled: true,
             config: OutboundConfig {
                 proxy: None,
                 no_proxy: None,
@@ -69,8 +83,83 @@ impl OutboundConnector {
     ) -> Result<Self, String> {
         Ok(Self {
             mark: None,
+            ip_preference: IpPreference::Ipv4,
+            ipv6_enabled: true,
             config: OutboundConfig::from_sources(outbound_proxy, no_proxy, use_env)?,
         })
+    }
+
+    pub(crate) fn with_ip_settings(
+        mut self,
+        ip_preference: IpPreference,
+        ipv6_enabled: bool,
+    ) -> Self {
+        self.ip_preference = ip_preference;
+        self.ipv6_enabled = ipv6_enabled;
+        self
+    }
+
+    pub(crate) fn allows_ipv6(&self) -> bool {
+        self.ipv6_enabled
+    }
+
+    fn interleave<T>(preferred: Vec<T>, fallback: Vec<T>) -> Vec<T> {
+        let mut preferred = preferred.into_iter();
+        let mut fallback = fallback.into_iter();
+        let mut ordered = Vec::new();
+        loop {
+            let mut found = false;
+            if let Some(addr) = preferred.next() {
+                ordered.push(addr);
+                found = true;
+            }
+            if let Some(addr) = fallback.next() {
+                ordered.push(addr);
+                found = true;
+            }
+            if !found {
+                break;
+            }
+        }
+        ordered
+    }
+
+    pub(crate) fn order_ip_addrs(
+        &self,
+        addrs: impl IntoIterator<Item = IpAddr>,
+    ) -> Vec<IpAddr> {
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        for addr in addrs {
+            match addr {
+                IpAddr::V4(_) => ipv4.push(addr),
+                IpAddr::V6(_) if self.ipv6_enabled => ipv6.push(addr),
+                IpAddr::V6(_) => {}
+            }
+        }
+        match self.ip_preference {
+            IpPreference::Ipv4 => Self::interleave(ipv4, ipv6),
+            IpPreference::Ipv6 => Self::interleave(ipv6, ipv4),
+        }
+    }
+
+    fn order_socket_addrs(
+        &self,
+        addrs: impl IntoIterator<Item = SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        for addr in addrs {
+            if addr.is_ipv4() {
+                ipv4.push(addr);
+            } else if self.ipv6_enabled {
+                ipv6.push(addr);
+            }
+        }
+        match self.ip_preference {
+            IpPreference::Ipv4 => Self::interleave(ipv4, ipv6),
+            IpPreference::Ipv6 => Self::interleave(ipv6, ipv4),
+        }
     }
 
     pub(crate) fn with_firewall_mark(mut self, mark: Option<u32>) -> Result<Self, String> {
@@ -153,10 +242,21 @@ impl OutboundConnector {
         target_port: u16,
     ) -> Result<TcpStream, String> {
         let mut stream = self.connect_tcp(&proxy.host, proxy.port).await?;
-        let target_host = if target_host.contains(':') && !target_host.starts_with('[') {
-            Cow::Owned(format!("[{target_host}]"))
+        // HTTP CONNECT normally lets the proxy resolve the destination. When
+        // IPv6 is explicitly disabled, resolve it here and send an IPv4
+        // literal instead, so the remote proxy cannot silently choose IPv6.
+        let target_host = if self.ipv6_enabled {
+            if target_host.contains(':') && !target_host.starts_with('[') {
+                Cow::Owned(format!("[{target_host}]"))
+            } else {
+                Cow::Borrowed(target_host)
+            }
         } else {
-            Cow::Borrowed(target_host)
+            Cow::Owned(
+                self.resolve_first_ip(target_host, target_port, "HTTP CONNECT")
+                    .await?
+                    .to_string(),
+            )
         };
 
         if let Some(username) = proxy.username.as_deref() {
@@ -183,7 +283,9 @@ impl OutboundConnector {
         target_port: u16,
         remote_dns: bool,
     ) -> Result<TcpStream, String> {
-        let target = socks5_target(target_host, target_port, remote_dns).await?;
+        let target = self
+            .socks5_target(target_host, target_port, remote_dns)
+            .await?;
         let socket = self.connect_tcp(&proxy.host, proxy.port).await?;
 
         let stream = if let Some(username) = proxy.username.as_deref() {
@@ -202,61 +304,211 @@ impl OutboundConnector {
         Ok(stream.into_inner())
     }
 
-    async fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, String> {
-        #[cfg(target_os = "linux")]
-        if let Some(mark) = self.mark {
-            let addrs = lookup_host((host, port))
-                .await
-                .map_err(|e| format!("TCP lookup: {e}"))?;
-            let mut last_error = None;
-            for addr in addrs {
-                let socket = if addr.is_ipv4() {
-                    tokio::net::TcpSocket::new_v4()
-                } else {
-                    tokio::net::TcpSocket::new_v6()
-                };
-                let socket = match socket {
-                    Ok(socket) => socket,
-                    Err(error) => {
-                        last_error = Some(error);
-                        continue;
-                    }
-                };
-                socket2::SockRef::from(&socket)
-                    .set_mark(mark)
-                    .map_err(|e| format!("SO_MARK {mark:#x}: {e}"))?;
-                match socket.connect(addr).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(error) => last_error = Some(error),
-                }
-            }
-            return Err(last_error.map_or_else(
-                || "TCP lookup returned no addresses".to_owned(),
-                |e| format!("TCP connect: {e}"),
-            ));
-        }
-        TcpStream::connect((host, port))
+    async fn resolve_first_ip(
+        &self,
+        host: &str,
+        port: u16,
+        context: &str,
+    ) -> Result<IpAddr, String> {
+        let resolved = lookup_host((host, port))
             .await
-            .map_err(|e| format!("TCP connect: {e}"))
+            .map_err(|e| format!("{context} DNS lookup: {e}"))?;
+        self.order_socket_addrs(resolved)
+            .into_iter()
+            .next()
+            .map(|addr| addr.ip())
+            .ok_or_else(|| {
+                if self.ipv6_enabled {
+                    format!("{context} DNS lookup returned no addresses")
+                } else {
+                    format!("{context} DNS lookup returned no IPv4 addresses (IPv6 is disabled)")
+                }
+            })
+    }
+
+    async fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+        let resolved = lookup_host((host, port))
+            .await
+            .map_err(|e| format!("TCP lookup: {e}"))?;
+        let addrs = self.order_socket_addrs(resolved);
+        if addrs.is_empty() {
+            return Err(if self.ipv6_enabled {
+                "TCP lookup returned no addresses".to_owned()
+            } else {
+                "TCP lookup returned no IPv4 addresses (IPv6 is disabled)".to_owned()
+            });
+        }
+
+        // Happy Eyeballs: start with the preferred family, then stagger
+        // subsequent candidates by 250 ms. A black-holed preferred-family
+        // route must not consume the entire connect timeout before the other
+        // family gets a chance. The outer timeout in `connect()` remains the
+        // total budget for all candidates.
+        #[cfg(target_os = "linux")]
+        let mark = self.mark;
+        let mut attempts = FuturesUnordered::new();
+        for (index, addr) in addrs.into_iter().enumerate() {
+            attempts.push(async move {
+                if index > 0 {
+                    tokio::time::sleep(Duration::from_millis(250 * index as u64)).await;
+                }
+
+                let socket = if addr.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .map_err(|error| format!("TCP socket for {addr}: {error}"))?;
+
+                #[cfg(target_os = "linux")]
+                if let Some(mark) = mark {
+                    socket2::SockRef::from(&socket)
+                        .set_mark(mark)
+                        .map_err(|error| format!("SO_MARK {mark:#x}: {error}"))?;
+                }
+
+                socket
+                    .connect(addr)
+                    .await
+                    .map_err(|error| format!("TCP connect to {addr}: {error}"))
+            });
+        }
+
+        let mut last_error = None;
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            "TCP connection failed without an address-specific error".to_owned()
+        }))
+    }
+
+    async fn socks5_target<'a>(
+        &self,
+        host: &'a str,
+        port: u16,
+        remote_dns: bool,
+    ) -> Result<TargetAddr<'a>, String> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if matches!(ip, IpAddr::V6(_)) && !self.ipv6_enabled {
+                return Err("IPv6 destination rejected because IPv6 is disabled".into());
+            }
+            return Ok(TargetAddr::Ip((ip, port).into()));
+        }
+
+        // SOCKS5H deliberately delegates DNS to the remote proxy while IPv6
+        // is allowed. A hard IPv6-off setting overrides remote DNS and sends
+        // a locally selected IPv4 literal, preventing the remote proxy from
+        // choosing an IPv6 destination behind the operator's back.
+        if remote_dns && self.ipv6_enabled {
+            return Ok(TargetAddr::Domain(Cow::Borrowed(host), port));
+        }
+
+        let ip = self.resolve_first_ip(host, port, "SOCKS5").await?;
+        Ok(TargetAddr::Ip((ip, port).into()))
     }
 }
 
-async fn socks5_target<'a>(
-    host: &'a str,
-    port: u16,
-    remote_dns: bool,
-) -> Result<TargetAddr<'a>, String> {
-    if remote_dns {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(TargetAddr::Ip((ip, port).into()));
-        }
-        return Ok(TargetAddr::Domain(Cow::Borrowed(host), port));
+#[cfg(test)]
+mod ip_family_tests {
+    use super::{IpPreference, OutboundConnector};
+    use std::net::{IpAddr, SocketAddr};
+    use tokio_socks::TargetAddr;
+
+    fn connector(preference: IpPreference, ipv6_enabled: bool) -> OutboundConnector {
+        OutboundConnector::direct().with_ip_settings(preference, ipv6_enabled)
     }
 
-    lookup_host((host, port))
-        .await
-        .map_err(|e| format!("SOCKS5 local DNS lookup: {e}"))?
-        .next()
-        .map(TargetAddr::Ip)
-        .ok_or_else(|| "SOCKS5 local DNS lookup returned no addresses".to_string())
+    fn addresses() -> Vec<SocketAddr> {
+        vec![
+            "[2001:db8::1]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+            "192.0.2.2:443".parse().unwrap(),
+        ]
+    }
+
+    #[test]
+    fn ipv4_preference_starts_ipv4_then_staggers_ipv6() {
+        let ordered = connector(IpPreference::Ipv4, true).order_socket_addrs(addresses());
+        assert!(ordered[0].is_ipv4());
+        assert!(ordered[1].is_ipv6());
+        assert!(ordered[2].is_ipv4());
+        assert!(ordered[3].is_ipv6());
+    }
+
+    #[test]
+    fn ipv6_preference_starts_ipv6_then_staggers_ipv4() {
+        let ordered = connector(IpPreference::Ipv6, true).order_socket_addrs(addresses());
+        assert!(ordered[0].is_ipv6());
+        assert!(ordered[1].is_ipv4());
+        assert!(ordered[2].is_ipv6());
+        assert!(ordered[3].is_ipv4());
+    }
+
+    #[test]
+    fn disabling_ipv6_removes_every_ipv6_candidate() {
+        let ordered = connector(IpPreference::Ipv6, false).order_socket_addrs(addresses());
+        assert_eq!(ordered.len(), 2);
+        assert!(ordered.iter().all(|addr| addr.is_ipv4()));
+        assert_eq!(
+            connector(IpPreference::Ipv6, false)
+                .order_ip_addrs([
+                    IpAddr::V6("2001:db8::1".parse().unwrap()),
+                    IpAddr::V4("192.0.2.1".parse().unwrap()),
+                ]),
+            vec![IpAddr::V4("192.0.2.1".parse().unwrap())]
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5h_keeps_remote_dns_when_ipv6_is_allowed() {
+        let connector = OutboundConnector::from_config(
+            Some("socks5h://127.0.0.1:1080"),
+            None,
+            false,
+        )
+        .unwrap()
+        .with_ip_settings(IpPreference::Ipv6, true);
+
+        let target = connector
+            .socks5_target("example.com", 443, true)
+            .await
+            .unwrap();
+        assert!(matches!(target, TargetAddr::Domain(_, 443)));
+    }
+
+    #[tokio::test]
+    async fn strict_ipv6_off_overrides_socks5h_remote_dns() {
+        let connector = OutboundConnector::from_config(
+            Some("socks5h://127.0.0.1:1080"),
+            None,
+            false,
+        )
+        .unwrap()
+        .with_ip_settings(IpPreference::Ipv6, false);
+
+        let target = connector
+            .socks5_target("localhost", 443, true)
+            .await
+            .unwrap();
+        match target {
+            TargetAddr::Ip(addr) => assert!(addr.is_ipv4()),
+            TargetAddr::Domain(_, _) => panic!("strict IPv6-off must not delegate DNS"),
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_ipv6_off_rejects_an_explicit_ipv6_socks_target() {
+        let connector = connector(IpPreference::Ipv4, false);
+        let result = connector
+            .socks5_target("2001:db8::1", 443, true)
+            .await;
+        assert!(result.is_err());
+    }
+
 }

@@ -336,6 +336,14 @@ LUCI_PACKAGE_FILE="$tmp/luci"
 CHECKSUMS_FILE="$tmp/SHA256SUMS"
 verify_assets >/dev/null
 
+# Local assets must fail closed when no trusted checksum manifest is present.
+CHECKSUMS_FILE=''
+if (verify_assets) >/dev/null 2>&1; then
+    printf 'FAIL: local assets without SHA256SUMS were accepted\n' >&2
+    exit 1
+fi
+CHECKSUMS_FILE="$tmp/SHA256SUMS"
+
 printf 'trusted payload\n' > "$tmp/digest-payload"
 payload_digest="sha256:$(sha256sum "$tmp/digest-payload" | sed 's/[[:space:]].*//')"
 verify_asset_digest "$tmp/digest-payload" "$payload_digest" "test payload"
@@ -449,11 +457,11 @@ dl() { printf 'mirror-eligible %s\n' "$1" >> "$backup_log"; : > "$2"; }
 # shellcheck disable=SC2317
 dl_url() { printf 'github-only %s\n' "$1" >> "$backup_log"; : > "$2"; }
 resolve_entware_assets
-grep -Fxq 'mirror-eligible https://github.com/valnesfjord/tg-ws-proxy-rs/releases/latest/download/tg-ws-proxy-mipsel-unknown-linux-musl.tar.gz' "$backup_log" || {
+grep -Fxq 'mirror-eligible https://github.com/Dmitry-akva/tg-ws-proxy-rs/releases/latest/download/tg-ws-proxy-mipsel-unknown-linux-musl.tar.gz' "$backup_log" || {
 	printf 'FAIL: the latest release URL is wrong: %s\n' "$(cat "$backup_log")" >&2
 	exit 1
 }
-grep -Fxq 'github-only https://github.com/valnesfjord/tg-ws-proxy-rs/releases/latest/download/SHA256SUMS' "$backup_log" || {
+grep -Fxq 'github-only https://github.com/Dmitry-akva/tg-ws-proxy-rs/releases/latest/download/SHA256SUMS' "$backup_log" || {
 	printf 'FAIL: the manifest is not fetched from the release itself: %s\n' "$(cat "$backup_log")" >&2
 	exit 1
 }
@@ -461,7 +469,7 @@ grep -Fxq 'github-only https://github.com/valnesfjord/tg-ws-proxy-rs/releases/la
 : > "$backup_log"
 TAG=v2.4.2-beta.1
 resolve_entware_assets
-grep -Fxq 'mirror-eligible https://github.com/valnesfjord/tg-ws-proxy-rs/releases/download/v2.4.2-beta.1/tg-ws-proxy-mipsel-unknown-linux-musl.tar.gz' "$backup_log" || {
+grep -Fxq 'mirror-eligible https://github.com/Dmitry-akva/tg-ws-proxy-rs/releases/download/v2.4.2-beta.1/tg-ws-proxy-mipsel-unknown-linux-musl.tar.gz' "$backup_log" || {
 	printf 'FAIL: --tag does not address the tagged release: %s\n' "$(cat "$backup_log")" >&2
 	exit 1
 }

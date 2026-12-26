@@ -180,11 +180,11 @@ class ProxyService : Service() {
     private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
 
     companion object {
-        const val ACTION_START = "io.github.valnesfjord.tgwsproxyrs.START"
-        const val ACTION_STOP = "io.github.valnesfjord.tgwsproxyrs.STOP"
+        const val ACTION_START = "io.github.dmitryakva.tgwsproxyrs.START"
+        const val ACTION_STOP = "io.github.dmitryakva.tgwsproxyrs.STOP"
         const val EXTRA_ARGS = "args"
         const val DEFAULT_ARGS =
-            "--default-domains --cf-balance --quiet --host 127.0.0.1 --link-ip 127.0.0.1"
+            "--default-domains --cf-balance --quiet --host 127.0.0.1 --link-ip 127.0.0.1 --ip-preference ipv4 --ipv6-enabled true"
         const val PREFS = "tg_ws_proxy"
         const val PREF_ARGS = "args"
         const val PREF_START_ON_BOOT = "start_on_boot"

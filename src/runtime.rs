@@ -4,7 +4,7 @@
 //! media lanes, and the always-on domain-fronting SNI. The WebSocket pool and
 //! foreground clients share the same view of the local routes to DC targets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, UdpSocket};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -67,7 +67,9 @@ impl Runtime {
 
     /// Configure preferred Cloudflare edges (`--cf-ip`).
     pub fn with_cf_ips(mut self, ips: Vec<IpAddr>) -> Self {
-        self.cf_ips = ips;
+        // Explicit Cloudflare edge addresses follow the same family policy as
+        // DNS results. IPv6 entries are removed entirely when IPv6 is disabled.
+        self.cf_ips = self.outbound.order_ip_addrs(ips);
         self
     }
 
@@ -99,26 +101,53 @@ impl Runtime {
     }
 
     pub(crate) fn direct_dc_target<'a>(&self, config: &'a Config, dc: u32) -> Option<&'a str> {
-        config
+        // Repeated `--dc-ip` entries retain their last-first order within each
+        // family, while the global IP preference decides which family is
+        // considered first. A locally unroutable IPv6 target is skipped and
+        // the next candidate (including IPv4) remains eligible.
+        let candidates: Vec<(IpAddr, &'a str)> = config
             .dc_ip
             .iter()
             .rev()
-            .find_map(|(id, ip)| (*id == dc && self.can_dial_dc(ip)).then_some(ip.as_str()))
+            .filter(|(id, _)| *id == dc)
+            .filter_map(|(_, ip)| ip.parse::<IpAddr>().ok().map(|addr| (addr, ip.as_str())))
+            .collect();
+        let ordered = self
+            .outbound
+            .order_ip_addrs(candidates.iter().map(|(addr, _)| *addr));
+        for addr in ordered {
+            let Some((_, target)) = candidates.iter().find(|(candidate, _)| *candidate == addr)
+            else {
+                continue;
+            };
+            let target = *target;
+            if self.can_dial_dc(target) {
+                return Some(target);
+            }
+        }
+        None
     }
 
     pub(crate) fn direct_dc_redirects(&self, config: &Config) -> HashMap<u32, String> {
-        config
-            .dc_ip
-            .iter()
-            .filter(|(_, ip)| self.can_dial_dc(ip))
-            .cloned()
-            .collect()
+        let mut redirects = HashMap::new();
+        let mut seen = HashSet::new();
+        for (dc, _) in &config.dc_ip {
+            if seen.insert(*dc)
+                && let Some(target) = self.direct_dc_target(config, *dc)
+            {
+                redirects.insert(*dc, target.to_owned());
+            }
+        }
+        redirects
     }
 
     fn can_dial_dc(&self, host: &str) -> bool {
         let Ok(ip) = host.parse::<Ipv6Addr>() else {
             return true;
         };
+        if !self.outbound.allows_ipv6() {
+            return false;
+        }
         // A proxy or a marked TCP socket can have a different route to the DC.
         if self.outbound.firewall_mark().is_some() || !self.outbound.connects_directly(host, 443) {
             return true;

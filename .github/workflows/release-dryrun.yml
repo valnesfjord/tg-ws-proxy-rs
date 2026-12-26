@@ -37,7 +37,7 @@ jobs:
         name: rehearse stable and beta release notes
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: Prepare stable and beta notes from one source
               shell: bash
               run: |
@@ -81,31 +81,24 @@ jobs:
                     - target: x86_64-unknown-linux-musl
                       qemu: qemu-x86_64-static
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
             - name: Install nightly + rust-src
               if: matrix.build_std
-              uses: dtolnay/rust-toolchain@nightly
-              with:
-                  components: rust-src
+              run: rustup toolchain install nightly-2026-12-23 --profile minimal --component rust-src
 
-            - name: Read pinned Rust toolchain
+            - name: Install pinned Rust toolchain
               if: ${{ !matrix.build_std }}
-              id: rust-toolchain
               shell: bash
               run: |
+                  set -euo pipefail
                   toolchain="$(sed -n -E 's/^channel = "(.+)"/\1/p' rust-toolchain.toml)"
                   test -n "$toolchain"
-                  echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-
-            - name: Install pinned Rust
-              if: ${{ !matrix.build_std }}
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+                  rustup toolchain install "$toolchain" --profile minimal
+                  rustup default "$toolchain"
 
             - name: Install cross
-              run: cargo install cross --locked
+              run: cargo install cross --version 0.2.5 --locked
 
             # release.yml builds the four non-mips targets through
             # taiki-e/upload-rust-binary-action, which has no hook to pack in the
@@ -115,7 +108,7 @@ jobs:
               if: matrix.build_std
               env:
                   RUSTFLAGS: -C target-feature=+crt-static -C link-self-contained=no
-              run: cross +nightly build --release --bin tg-ws-proxy --target ${{ matrix.target }} -Z build-std=std,panic_abort
+              run: cross +nightly-2026-12-23 build --release --bin tg-ws-proxy --target ${{ matrix.target }} -Z build-std=std,panic_abort
 
             - name: Build
               if: ${{ !matrix.build_std }}
@@ -152,13 +145,13 @@ jobs:
                       "target/${{ matrix.target }}/release/tg-ws-proxy" ${{ matrix.qemu }} \
                       "${{ matrix.qemu_cpu }}"
 
-            - uses: actions/upload-artifact@v7
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: packed-${{ matrix.target }}
                   path: target/${{ matrix.target }}/release/tg-ws-proxy
                   if-no-files-found: error
 
-    # The Windows 7 legs are release-only too, and tier 3 on a floating
+    # The Windows 7 legs are release-only too, and tier 3 on a dated
     # nightly: the likeliest thing to break between two tags. Same script as
     # release.yml, minus the upload.
     win7:
@@ -169,17 +162,16 @@ jobs:
             matrix:
                 target: [x86_64-win7-windows-msvc, i686-win7-windows-msvc]
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-            - uses: dtolnay/rust-toolchain@nightly
-              with:
-                  components: rust-src, llvm-tools
+            - name: Install dated nightly toolchain
+              run: rustup toolchain install nightly-2026-12-23 --profile minimal --component rust-src --component llvm-tools
 
             - name: Build and check
               shell: bash
               run: .github/scripts/build-win7.sh "${{ matrix.target }}" "tg-ws-proxy-${{ matrix.target }}.zip"
 
-            - uses: actions/upload-artifact@v7
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: win7-${{ matrix.target }}
                   path: tg-ws-proxy-${{ matrix.target }}.zip
@@ -189,11 +181,11 @@ jobs:
         name: rehearse the android release job
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
             # For keytool, below. release.yml pins the same JDK.
             - name: Set up JDK 17
-              uses: actions/setup-java@v5
+              uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520 # v5.4.0
               with:
                   distribution: temurin
                   java-version: "17"

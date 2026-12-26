@@ -1,5 +1,11 @@
 # tg-ws-proxy-rs
 
+> This document describes the upstream maintainer's Docker image. This fork does
+> not publish a Docker image, and `valnesfjord/tg-ws-proxy-rs` does not contain
+> this fork's security or IPv4/IPv6 changes. Build this fork from source to use
+> those changes.
+
+
 **Telegram MTProto ↔ WebSocket bridge proxy**, written in Rust.
 
 It listens for Telegram Desktop's MTProto connections on a local port and tunnels
@@ -136,7 +142,7 @@ Every flag except `--dc-ip` also has a `TG_*` environment variable. Booleans acc
 | `TG_POOL_AUTO_RENEW` | `--pool-auto-renew` | `false` | Keep the pool warm while idle by replacing connections as they expire (background WebSockets) |
 | `TG_MAX_CONNECTIONS` | `--max-connections` | auto | Max concurrent client connections |
 | `TG_BUF_KB` | `--buf-kb` | `256` | Socket buffer size (accepted, currently unused) |
-| `TG_DEFAULT_DOMAINS` | `--default-domains` | `false` | Use the built-in Cloudflare domain list from GitHub — no Cloudflare account needed |
+| `TG_DEFAULT_DOMAINS` | `--default-domains` | `false` | Use the fixed Cloudflare domain list embedded in the binary; no runtime download |
 | `TG_CF_DOMAIN` | `--cf-domain` | — | Your own Cloudflare-proxied domain(s), comma-separated |
 | `TG_CF_WORKER_DOMAIN` | `--cf-worker-domain` | — | Cloudflare Worker domain(s) for the TCP-tunnel fallback |
 | `TG_CF_PRIORITY` | `--cf-priority` | `false` | Try the Cloudflare tiers before direct WS |
@@ -163,7 +169,7 @@ When `TG_OUTBOUND_PROXY` is unset, the standard `HTTPS_PROXY`, `ALL_PROXY`,
 ## Common setups
 
 ```bash
-# Cloudflare routing with zero setup — domain list fetched from GitHub
+# Cloudflare routing using the upstream image's embedded default domain list
 docker run -d -p 1443:1443 -e TG_DEFAULT_DOMAINS=true valnesfjord/tg-ws-proxy-rs
 
 # Same, but try Cloudflare first and fall back to direct WS

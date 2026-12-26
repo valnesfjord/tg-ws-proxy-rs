@@ -21,7 +21,7 @@ jobs:
     create-release:
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: Prepare tag-specific release notes
               id: release-notes
               shell: bash
@@ -29,7 +29,7 @@ jobs:
                   output="${RUNNER_TEMP}/release-notes.md"
                   .github/scripts/prepare-release-notes.sh "${GITHUB_REF_NAME}" "$output"
                   echo "path=$output" >> "$GITHUB_OUTPUT"
-            - uses: taiki-e/create-gh-release-action@v1
+            - uses: taiki-e/create-gh-release-action@f67cf7b2dadd83d36b981e674a6b08063997ce68 # v1.10.0
               with:
                   token: ${{ secrets.GITHUB_TOKEN }}
                   changelog: ${{ steps.release-notes.outputs.path }}
@@ -72,27 +72,22 @@ jobs:
                       win7: true
         runs-on: ${{ matrix.os }}
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-            - name: Read pinned Rust toolchain
+            - name: Install pinned Rust toolchain
               if: matrix.target != 'mipsel-unknown-linux-musl' && matrix.target != 'mips-unknown-linux-musl' && !matrix.win7
-              id: rust-toolchain
               shell: bash
               run: |
+                  set -euo pipefail
                   toolchain="$(sed -n -E 's/^channel = "(.+)"/\1/p' rust-toolchain.toml)"
                   test -n "$toolchain"
-                  echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-
-            - name: Install pinned Rust
-              if: matrix.target != 'mipsel-unknown-linux-musl' && matrix.target != 'mips-unknown-linux-musl' && !matrix.win7
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+                  rustup toolchain install "$toolchain" --profile minimal
+                  rustup default "$toolchain"
 
             # Default path (all targets except the mips variants)
             - name: Build & upload (default)
               if: matrix.target != 'mipsel-unknown-linux-musl' && matrix.target != 'mips-unknown-linux-musl' && !matrix.win7
-              uses: taiki-e/upload-rust-binary-action@v1
+              uses: taiki-e/upload-rust-binary-action@92dc87a8bd09e5b99fb56aa2ed941d7be8331760 # v1.30.1
               with:
                   bin: tg-ws-proxy
                   target: ${{ matrix.target }}
@@ -100,9 +95,7 @@ jobs:
 
             - name: Install nightly + rust-src + llvm-tools (win7)
               if: matrix.win7
-              uses: dtolnay/rust-toolchain@nightly
-              with:
-                  components: rust-src, llvm-tools
+              run: rustup toolchain install nightly-2026-12-23 --profile minimal --component rust-src --component llvm-tools
 
             - name: Build, check and upload (win7)
               if: matrix.win7
@@ -118,13 +111,11 @@ jobs:
             # Special path for mipsel: nightly + build-std, then upload via gh cli
             - name: Install nightly + rust-src (mipsel and mips)
               if: matrix.target == 'mipsel-unknown-linux-musl' || matrix.target == 'mips-unknown-linux-musl'
-              uses: dtolnay/rust-toolchain@nightly
-              with:
-                  components: rust-src
+              run: rustup toolchain install nightly-2026-12-23 --profile minimal --component rust-src
 
             - name: Install cross (mipsel and mips)
               if: matrix.target == 'mipsel-unknown-linux-musl' || matrix.target == 'mips-unknown-linux-musl'
-              run: cargo install cross --locked
+              run: cargo install cross --version 0.2.5 --locked
 
             # `crt-static` is not the default on the mips musl targets the way it
             # is on every other musl target here, and switching it on alone fails:
@@ -142,13 +133,13 @@ jobs:
               if: matrix.target == 'mipsel-unknown-linux-musl'
               env:
                   RUSTFLAGS: -C target-feature=+crt-static -C link-self-contained=no
-              run: cross +nightly build --release --bin tg-ws-proxy --target mipsel-unknown-linux-musl -Z build-std=std,panic_abort
+              run: cross +nightly-2026-12-23 build --release --bin tg-ws-proxy --target mipsel-unknown-linux-musl -Z build-std=std,panic_abort
 
             - name: Build (mips, build-std)
               if: matrix.target == 'mips-unknown-linux-musl'
               env:
                   RUSTFLAGS: -C target-feature=+crt-static -C link-self-contained=no
-              run: cross +nightly build --release --bin tg-ws-proxy --target mips-unknown-linux-musl -Z build-std=std,panic_abort
+              run: cross +nightly-2026-12-23 build --release --bin tg-ws-proxy --target mips-unknown-linux-musl -Z build-std=std,panic_abort
 
             - name: Inspect build output (mips variants)
               if: matrix.target == 'mipsel-unknown-linux-musl' || matrix.target == 'mips-unknown-linux-musl'
@@ -201,7 +192,7 @@ jobs:
             TG_ANDROID_KEY_ALIAS: ${{ secrets.TG_ANDROID_KEY_ALIAS }}
             TG_ANDROID_KEY_PASSWORD: ${{ secrets.TG_ANDROID_KEY_PASSWORD }}
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
             # ReleaseSigning calls signing configured only when all four of
             # storeFile/storePassword/keyAlias/keyPassword are present and
@@ -248,14 +239,14 @@ jobs:
                   fi
 
             - name: Set up JDK 17
-              uses: actions/setup-java@v5
+              uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520 # v5.4.0
               with:
                   distribution: temurin
                   java-version: "17"
 
             # Performs the Gradle wrapper JAR checksum validation, same as CI.
             - name: Set up Gradle
-              uses: gradle/actions/setup-gradle@v4
+              uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
 
             # The runner images ship a single NDK and bump it without notice,
             # which silently changes the toolchain the native library is built
@@ -270,18 +261,13 @@ jobs:
                   "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
                   echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
 
-            - name: Read pinned Rust toolchain
-              id: rust-toolchain
+            - name: Install pinned Rust toolchain
               shell: bash
               run: |
                   toolchain="$(sed -n -E 's/^channel = "(.+)"/\1/p' rust-toolchain.toml)"
                   test -n "$toolchain"
-                  echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-
-            - name: Set up Rust
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
+                  rustup toolchain install "$toolchain" --profile minimal
+                  rustup default "$toolchain"
 
             # A keystore is a binary file, so the secret carries it base64-encoded
             # and only the path reaches Gradle. No `set -x` anywhere in this job:
@@ -380,7 +366,7 @@ jobs:
             IPK_SDK_FILE: openwrt-sdk-24.10.5-mediatek-filogic_gcc-13.3.0_musl.Linux-x86_64.tar.zst
             IPK_SDK_SHA256: 0fa98c542ee07f1423ebcdce19aed464bc7f8008ef2cbe83cb723ec694ed8c56
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
             - name: Download and verify OpenWrt SDKs
               shell: bash
@@ -506,7 +492,7 @@ jobs:
             # Only the scripts are needed, not a full working tree -- but `gh`
             # also refuses to infer the repository without one, hence --repo on
             # every gh call below.
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
             # UPX is pinned to 4.2.4, and this is not a stale pin: every 5.x
             # unpacking stub calls `memfd_create` before anything else, which

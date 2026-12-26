@@ -11,7 +11,6 @@ use std::time::Duration;
 use clap::Parser;
 use tg_ws_proxy_rs::check::run_check;
 use tg_ws_proxy_rs::config::{Config, default_dc_ips, default_dc_overrides};
-use tg_ws_proxy_rs::default_domains::fetch_default_domains;
 use tg_ws_proxy_rs::faketls::{FakeTlsClientHello, TLS_DIGEST_LEN};
 use tg_ws_proxy_rs::outbound::OutboundConnector;
 use tg_ws_proxy_rs::pool::WsPool;
@@ -165,11 +164,6 @@ async fn handle_client_rejects_an_unmarked_pool_when_mark_requested() {
     )
     .await
     .unwrap();
-}
-
-#[test]
-fn old_default_domain_helpers_still_compile() {
-    let _future = fetch_default_domains();
 }
 
 #[test]

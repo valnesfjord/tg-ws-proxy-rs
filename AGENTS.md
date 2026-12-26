@@ -33,10 +33,9 @@ src/
   pool.rs                Pre-warmed pool of idle WebSocket connections per DC (cuts handshake latency)
   check.rs               `--check` connectivity tester for CF domains and upstream MTProto proxies
   limits.rs              Connection cap derived from the process file-descriptor budget
-  default_domains.rs      Fetches + deobfuscates the community CF-proxy domain list from GitHub
-  runtime.rs              Shared runtime state (outbound connector, fronting window, DC metadata)
-  outbound/               Outbound TCP connector: HTTP/SOCKS5(h) proxy support, NO_PROXY matching
-  default_domains/http.rs  Minimal HTTPS GET used only to fetch the default domain list
+  default_domains.rs      Deobfuscates the fixed CF-proxy domain list embedded in the binary
+  runtime.rs              Shared runtime state (outbound connector, IP-family policy, fronting, DC metadata)
+  outbound/               Outbound TCP connector: HTTP/SOCKS5(h), NO_PROXY, IPv4/IPv6 preference and strict IPv6 filter
 
 tests/                   Integration tests (one file per subsystem, mirrors src/ module names)
 tests/common/mod.rs      Shared integration fixtures (fake HTTP CONNECT proxy, proxy-connection driver)

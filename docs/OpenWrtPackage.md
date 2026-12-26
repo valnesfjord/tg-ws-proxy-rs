@@ -20,6 +20,24 @@ The installer and package hooks leave firewall policy to the administrator.
 Enabling [transparent Telegram](#transparent-telegram) starts the binary with
 permission to manage its own TPROXY table and policy routes.
 
+## IPv4 and IPv6
+
+The **Telegram DC overrides** field accepts both `DC:IPv4` and `DC:IPv6`, for
+example `2:149.154.167.220` or `2:2001:db8::1`. Multiple entries for one DC
+allow both families to be configured; the preferred family is selected first
+when a local IPv6 route exists. Built-in direct Telegram WebSocket bootstrap
+addresses remain IPv4-only, so add both actual endpoints as separate entries
+for a DC when you want IPv6 preference to apply to that direct route.
+
+The LuCI **Routing** tab has two independent options. **Preferred IP family**
+chooses IPv4-first (default) or IPv6-first when local DNS returns both; the
+connector starts the preferred family first and staggers fallback attempts.
+**Allow IPv6** is the strict switch. Disable it to reject IPv6 candidates and
+explicit IPv6 destinations. It also overrides HTTP CONNECT/SOCKS5H remote DNS
+by resolving destination names locally and passing an IPv4 address to the
+proxy. The service passes these options as `TG_IP_PREFERENCE` and
+`TG_IPV6_ENABLED`.
+
 ## Transparent Telegram
 
 Install `ip-full` and `kmod-nft-tproxy` from the router's firmware feed. The
@@ -203,22 +221,22 @@ core IPKs, per-router optimization wrappers or package feeds.
 Run on the router as root:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | sh
+wget -O /tmp/tg-ws-proxy-install.sh https://raw.githubusercontent.com/Dmitry-akva/tg-ws-proxy-rs/main/install.sh
+vi /tmp/tg-ws-proxy-install.sh
+sh /tmp/tg-ws-proxy-install.sh
 ```
 
-The regular binary is the default. UPX is an explicit choice because it saves
+Do not pipe an unreviewed remote script directly into a shell. The regular binary is the default. UPX is an explicit choice because it saves
 flash space at the cost of higher non-evictable runtime memory:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | \
-  sh -s -- --upx
+sh /tmp/tg-ws-proxy-install.sh --upx
 ```
 
 Install the latest beta, optionally with UPX:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/main/install.sh | \
-  sh -s -- --channel beta --upx
+sh /tmp/tg-ws-proxy-install.sh --channel beta --upx
 ```
 
 Environment equivalents are available for automation:
@@ -305,7 +323,7 @@ The LuCI page moves from **Services → Telegram WS Proxy** to
 ## Local assets
 
 When the router cannot reach GitHub, download the files **on a computer**
-that can. From one [release](https://github.com/valnesfjord/tg-ws-proxy-rs/releases),
+that can. From one [release](https://github.com/Dmitry-akva/tg-ws-proxy-rs/releases),
 save these three assets into an empty directory, preserving their filenames:
 
 - The `tg-ws-proxy-*.tar.gz` for your router's CPU (for example,
@@ -319,7 +337,7 @@ install streams it directly to the shell. Use the tag of the release you chose:
 
 ```sh
 TAG=v2.7.2
-curl -fL "https://raw.githubusercontent.com/valnesfjord/tg-ws-proxy-rs/$TAG/install.sh" -o install.sh
+curl -fL "https://raw.githubusercontent.com/Dmitry-akva/tg-ws-proxy-rs/$TAG/install.sh" -o install.sh
 ```
 
 With one archive and one LuCI package in the directory, run the following

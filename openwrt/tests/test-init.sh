@@ -158,6 +158,8 @@ for expected in \
     'TG_LINK_IP=proxy.example.test' \
     'TG_LISTEN_FAKETLS_DOMAIN=www.google.com' \
     'TG_OUTBOUND_PROXY=socks5h://127.0.0.1:5330' \
+    'TG_IP_PREFERENCE=ipv4' \
+    'TG_IPV6_ENABLED=true' \
     'TG_CF_WORKER_DOMAIN=worker-one.example,worker-two.example' \
     'RUST_LOG=warn,tg_ws_proxy=trace,tg_ws_proxy_rs=trace' \
     'TG_CF_PRIORITY=true' \
@@ -173,6 +175,17 @@ for legacy_env in TG_LOG_FILE TG_VERBOSE TG_QUIET; do
 done
 has_event 'append:command:--dc-ip 2:149.154.167.220' || { printf 'FAIL: missing DC2 command argument\n' >&2; exit 1; }
 has_event 'append:command:--dc-ip 4:149.154.167.220' || { printf 'FAIL: missing DC4 command argument\n' >&2; exit 1; }
+
+# IP-family settings are propagated and can be hard-disabled independently.
+EVENTS=(); ENVS=(); CFG=(); LISTS=()
+CFG[main.enabled]=1
+CFG[main.secret]=0123456789abcdef0123456789abcdef
+CFG[main.ip_preference]=ipv6
+CFG[main.ipv6_enabled]=0
+start_service
+has_env 'TG_IP_PREFERENCE=ipv6' || { printf 'FAIL: IPv6 preference was not propagated\n' >&2; exit 1; }
+has_env 'TG_IPV6_ENABLED=false' || { printf 'FAIL: strict IPv6 disable was not propagated\n' >&2; exit 1; }
+
 
 # A scalar cf_worker_domain from an earlier local package remains accepted.
 EVENTS=(); ENVS=(); CFG=(); LISTS=()
